@@ -404,6 +404,33 @@ test('sidebar folder status badges & top Recents: aggregates collapsed folders, 
   assert.equal(h.doc.querySelector('[data-testid="conversation-row-sidebar"] span.truncate').textContent, '排查终端状态栏渲染异常');
   assert.equal(h.doc.querySelectorAll('#ag-claude-recent-section .ag-recent-proj').length, 0, 'Variant A uses pure single-line rows');
   assert.match(recentRows[1].getAttribute('title') || '', /Project: 项目B/, 'hover title exposes project name in default English UI');
+
+  /* Compact mode right-click supports Copy Conversation ID (with execCommand fallback when clipboard API is absent) */
+  let fallbackCopied = '';
+  h.doc.execCommand = (cmd) => {
+    if (cmd === 'copy') {
+      const active = h.doc.activeElement;
+      fallbackCopied = active && typeof active.value === 'string' ? active.value : '';
+      return Boolean(fallbackCopied);
+    }
+    return false;
+  };
+  recentRows[1].dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, altKey: true }));
+  assert.equal(h.doc.getElementById('ag-recent-row-menu'), null, 'Alt+right-click preserves pass-through without opening custom menu');
+  recentRows[1].dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 80 }));
+  const compactMenu = h.doc.getElementById('ag-recent-row-menu');
+  assert.ok(compactMenu, 'compact recent row right-click opens menu');
+  assert.equal(compactMenu.querySelector('[data-ag-rm-act="rename"]'), null, 'compact mode omits inline rename item');
+  const compactCopyBtn = compactMenu.querySelector('[data-ag-rm-act="copy-id"]');
+  assert.ok(compactCopyBtn && !compactCopyBtn.disabled, 'copy-id stays enabled even without sidebar actionsCtx');
+  assert.match(compactCopyBtn.textContent, /Copy Conversation ID/);
+  compactCopyBtn.click();
+  await h.microtasks();
+  assert.equal(fallbackCopied, 'conv-running', 'fallback execCommand copies exact conversation ID');
+  assert.equal(h.doc.getElementById('ag-recent-row-menu'), null, 'menu closes after copying ID');
+  const compactToast = h.doc.getElementById('ag-projects-float-toast');
+  assert.ok(compactToast && /Conversation ID copied/.test(compactToast.textContent), 'shows copied feedback toast');
+
   recentRows[1].click();
   assert.deepEqual(JSON.parse(JSON.stringify(navigatedTo)), { to: '/c/$cascadeId', params: { cascadeId: 'conv-running' } });
   h.cleanups.forEach((fn) => fn());
@@ -1260,7 +1287,7 @@ test('projects workspace: 3-level Claude Projects flow (grid -> detail page with
       };
     }
     if (action === 'pickFolder') {
-      return { ok: true, canceled: false, folderPath: '/Volumes/GM7/CivilLaw/Guide', name: 'Guide' };
+      return { ok: true, canceled: false, folderPath: '/Volumes/Docs/Reference/Guide', name: 'Guide' };
     }
     if (action === 'saveContext') {
       savedPayload = payload;
@@ -1367,7 +1394,7 @@ test('projects workspace: 3-level Claude Projects flow (grid -> detail page with
   await h.microtasks();
   await h.microtasks();
   assert.equal(savedPayload.extraFolders.length, 1, 'extra folder persisted via saveContext');
-  assert.equal(savedPayload.extraFolders[0].absPath, '/Volumes/GM7/CivilLaw/Guide');
+  assert.equal(savedPayload.extraFolders[0].absPath, '/Volumes/Docs/Reference/Guide');
   assert.match(view.querySelector('[data-ag-pd-folder-toggle]').textContent, /Guide/, 'active folder trigger reflects newly added folder');
 
   /* 4c. Right-hand Scheduled section opens Claude-style Create scheduled task modal and saves recurring task */
@@ -1536,11 +1563,33 @@ test('unified sidebar Recents: mixes project & standalone chats without 8-item c
     'hover pin calls updateConversationAnnotations'
   );
 
-  /* More menu: jump straight to owning project detail */
+  /* More menu: copy conversation ID + jump straight to owning project detail */
+  const copiedTexts = [];
+  Object.defineProperty(h.window.navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: async (txt) => {
+        copiedTexts.push(txt);
+      }
+    }
+  });
   rows[0].querySelector('[data-ag-recent-menu="c-1"]').click();
   const menu = h.doc.getElementById('ag-recent-row-menu');
   assert.ok(menu, 'more menu opened');
-  const projItem = menu.querySelector('[data-ag-rm-act="open-project"]');
+  const copyIdItem = menu.querySelector('[data-ag-rm-act="copy-id"]');
+  assert.ok(copyIdItem && !copyIdItem.disabled, 'more menu exposes enabled Copy Conversation ID entry');
+  assert.match(copyIdItem.textContent, /Copy Conversation ID/);
+  copyIdItem.click();
+  await h.microtasks();
+  assert.deepEqual(copiedTexts, ['c-1'], 'clicking Copy Conversation ID writes cascade ID to clipboard');
+  assert.equal(h.doc.getElementById('ag-recent-row-menu'), null, 'more menu closes after copying ID');
+  const copyToast = h.doc.getElementById('ag-projects-float-toast');
+  assert.ok(copyToast && /Conversation ID copied/.test(copyToast.textContent), 'shows floating toast after copying ID');
+
+  rows[0].querySelector('[data-ag-recent-menu="c-1"]').click();
+  const menu2 = h.doc.getElementById('ag-recent-row-menu');
+  assert.ok(menu2, 'more menu reopened');
+  const projItem = menu2.querySelector('[data-ag-rm-act="open-project"]');
   assert.ok(projItem, 'menu exposes owning project entry');
   assert.match(projItem.textContent, /前端工程重构/);
   projItem.click();
@@ -1548,6 +1597,17 @@ test('unified sidebar Recents: mixes project & standalone chats without 8-item c
   const view = h.doc.getElementById('ag-claude-projects-view');
   assert.ok(view && view.getAttribute('data-open') === 'true', 'clicking project entry opens project detail view');
   assert.match(view.querySelector('.ag-pd-crumb-cur').textContent, /前端工程重构/);
+
+  /* Right-click conversation row inside Projects Workspace also exposes Copy Conversation ID */
+  const pdChatRow = view.querySelector('[data-ag-pd-chat="c-1"]');
+  assert.ok(pdChatRow, 'project detail view lists conversation c-1');
+  pdChatRow.dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+  const pdMenu = h.doc.getElementById('ag-recent-row-menu');
+  assert.ok(pdMenu, 'right-clicking project chat row opens action menu');
+  assert.equal(pdMenu.querySelector('[data-ag-rm-act="rename"]'), null, 'project detail menu omits sidebar inline rename');
+  pdMenu.querySelector('[data-ag-rm-act="copy-id"]').click();
+  await h.microtasks();
+  assert.deepEqual(copiedTexts, ['c-1', 'c-1'], 'project detail right-click copies conversation ID');
 
   /* Inline rename via menu */
   rows[0].querySelector('[data-ag-recent-menu="c-1"]').click();

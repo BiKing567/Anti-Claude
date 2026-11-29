@@ -4171,6 +4171,17 @@ test('[Scheme C · Orchestrator Level-3 Planner Effort & Official Whitelisted Ex
   };
   window.eval(customJsSrc);
 
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: 953 });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 971 });
+  triggerBtn.getBoundingClientRect = () => ({
+    left: 310,
+    right: 563,
+    top: 885,
+    bottom: 913,
+    width: 253,
+    height: 28
+  });
+
   try {
     /* Open Level 1 menu and let async getMendelFlags resolve */
     triggerBtn.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0 }));
@@ -4244,6 +4255,29 @@ test('[Scheme C · Orchestrator Level-3 Planner Effort & Official Whitelisted Ex
     assert.equal(pickedPlannerVal, 1532, 'sets orchestrator planner to Gemini 4 Neon (High)');
     assert.equal(mainPop.getAttribute('data-open'), 'false', 'closes popover after choosing planner effort');
     assert.equal(triPop.getAttribute('data-open'), 'false');
+
+    /* Re-open after selecting Orchestrator · Gemini 4 Neon (High): active row omits High effort badge and triPop stays strictly on the right */
+    triggerBtn.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    mainPop.querySelector('[data-ag-cm-subtrigger="more"]').click();
+    const activeNeonRow = subPop.querySelector('[data-ag-cm-more-family="Orchestrator · Gemini 4 Neon"]');
+    assert.ok(activeNeonRow, 'active Orchestrator row rendered in Level 2');
+    assert.equal(activeNeonRow.querySelector('.ag-cm-orch-eff'), null, 'does not render effort text badge that crowds model name');
+    assert.equal(activeNeonRow.textContent.trim(), 'Orchestrator · Gemini 4 Neon', 'active row displays full model name without effort suffix');
+    assert.ok(activeNeonRow.querySelector('.ag-cm-dot'), 'active Orchestrator row shows subtle blue dot indicator');
+
+    activeNeonRow.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    const mainLeft = parseInt(mainPop.style.left, 10);
+    const subLeft = parseInt(subPop.style.left, 10);
+    const triLeft = parseInt(triPop.style.left, 10);
+    assert.ok(mainLeft >= 12 && mainLeft < subLeft, `Level 1 sits left of Level 2 (main=${mainLeft}, sub=${subLeft})`);
+    assert.ok(triLeft >= subLeft + 280, `Level 3 cascades strictly to the right of Level 2 without overlap (sub=${subLeft}, tri=${triLeft})`);
+    assert.ok(triLeft + 232 <= 943, `Level 3 stays within 953px viewport right edge (triRight=${triLeft + 232})`);
+    assert.equal(mainPop.getAttribute('data-cascade-shifted'), 'true');
+
+    /* Moving down to Other models closes Level 3 without snapping Level 2 away from pointer */
+    subPop.querySelector('[data-ag-cm-more-family="Claude Opus 5.5"]').dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    assert.equal(triPop.getAttribute('data-open'), 'false');
+    assert.equal(parseInt(subPop.style.left, 10), subLeft, 'Level 2 horizontal position stays latched while more submenu remains open');
 
     window.__agClaudeUxDispose();
     assert.equal(doc.getElementById('ag-claude-model-tripop'), null, 'teardown removes Level 3 popover');
