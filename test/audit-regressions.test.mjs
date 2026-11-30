@@ -5171,3 +5171,135 @@ test('[Performance Hardening] removes high-cost global :has() selectors, skips s
   }
 });
 
+test('[Pinned Sidebar Deadlock Recovery] exits data-ag-sb-unified="empty" when TanStack Virtual commits 0px Pinned rows under display:none, handles co-batched data-subtext + style reflows, and translates v2.36 "Pinned" header', { skip: skipDom }, async () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const coreDict = JSON.parse(fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8'));
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <div id="root">
+        <div class="bg-sidebar">
+          <div class="sb-grand">
+            <div class="sb-parent">
+              <div data-testid="conversation-list-sidebar">
+                <div class="w-full relative" style="height: 120px;">
+                  <div data-index="0" style="position: sticky; top: 0px;">
+                    <div data-testid="section-header" data-title="Projects"><span>Projects</span><button data-testid="sidebar-add-project-button">+</button></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const storeState = {
+    sidebarProjects: { projects: [{ id: 'proj-1', name: 'Demo Project', folderUris: [] }] },
+    trajectorySummaries: {
+      indexes: { pinned: {}, sidebar: { 'c-1': true, 'c-2': true, 'c-3': true } },
+      summaries: {
+        'c-1': { annotations: { title: 'Locate Devin App On Computer' }, lastModifiedTime: { seconds: nowSec - 20 }, trajectoryMetadata: { projectId: 'outside-of-project' }, status: 1 },
+        'c-2': { annotations: { title: 'Casual Greeting' }, lastModifiedTime: { seconds: nowSec - 40 }, trajectoryMetadata: { projectId: 'outside-of-project' }, status: 1 },
+        'c-3': { annotations: { title: 'Regular Unpinned Chat' }, lastModifiedTime: { seconds: nowSec - 60 }, trajectoryMetadata: { projectId: 'proj-1' }, status: 1 }
+      }
+    }
+  };
+  const listeners = new Set();
+  const sb = doc.querySelector('[data-testid="conversation-list-sidebar"]');
+  const sbParent = doc.querySelector('.sb-parent');
+  const sbList = sb.firstElementChild;
+  sbList.__reactFiber$pinTest = {
+    memoizedProps: {
+      sidebarStore: {
+        getState: () => storeState,
+        subscribe: (fn) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        }
+      },
+      sidebarRouter: { state: { location: { pathname: '/' } }, navigate: () => {} }
+    }
+  };
+
+  window.ctx = {
+    dict: coreDict,
+    modules: { i18n: true, claudeUxHideSidebarProjects: true },
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+
+  try {
+    await new Promise((r) => setTimeout(r, 35));
+    /* Frame 0 (cold boot before pinned snapshot arrives): wrapper collapses to empty */
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'empty', 'collapses empty wrapper when 0 pinned chats exist');
+
+    /* Frame 1: Pinned snapshot arrives while sbParent was display:none; TanStack Virtual commits 0px offsets & sticky cutItem */
+    storeState.trajectorySummaries.summaries['c-1'].annotations.pinned = true;
+    storeState.trajectorySummaries.summaries['c-2'].annotations.pinned = true;
+    storeState.trajectorySummaries.indexes.pinned = { 'c-1': true, 'c-2': true };
+    delete storeState.trajectorySummaries.indexes.sidebar['c-1'];
+    delete storeState.trajectorySummaries.indexes.sidebar['c-2'];
+
+    sbList.innerHTML = `
+      <div data-index="0" style="position: absolute; transform: translateY(0px);">
+        <div data-testid="section-header" data-title="Pinned"><div data-testid="pinned-section-header"><span>Pinned</span></div></div>
+      </div>
+      <div data-index="1" style="position: absolute; transform: translateY(0px);">
+        <div data-testid="conversation-row-sidebar" data-pinned="true" data-subtext=""><a href="/c/c-1" aria-label="Locate Devin App On Computer"></a><div class="flex-col"><span>Locate Devin App On Computer</span></div></div>
+      </div>
+      <div data-index="2" style="position: absolute; transform: translateY(0px);">
+        <div data-testid="conversation-row-sidebar" data-pinned="true" data-subtext=""><a href="/c/c-2" aria-label="Casual Greeting"></a><div class="flex-col"><span>Casual Greeting</span></div></div>
+      </div>
+      <div data-index="3" style="position: absolute; transform: translateY(0px);"></div>
+      <div data-index="4" style="position: sticky; top: 0px;">
+        <div data-testid="section-header" data-title="Projects"><span>Projects</span><button data-testid="sidebar-add-project-button">+</button></div>
+      </div>
+    `;
+    for (const fn of listeners) fn();
+    await new Promise((r) => setTimeout(r, 45));
+
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'pinned', 'immediately unlocks wrapper from empty deadlock');
+    assert.equal(sbParent.style.getPropertyValue('--ag-sb-pinned-height'), '104px', 'seeds deterministic fallback height while translateY is 0');
+    assert.equal(
+      sbList.querySelector('[data-testid="pinned-section-header"] span').textContent,
+      '置顶对话',
+      'translates v2.36 concise "Pinned" header to 置顶对话'
+    );
+    assert.deepEqual(
+      [0, 1, 2, 3, 4].map((i) => sbList.querySelector(`[data-index="${i}"]`).getAttribute('data-ag-sb-hide-proj') === '1'),
+      [false, false, false, false, true],
+      'keeps Pinned header, rows & spacer visible while hiding Projects header'
+    );
+
+    /* Co-batched mutation: data-subtext + ResizeObserver translateY(106px) in the same microtask */
+    const row1 = sbList.querySelector('[data-index="1"] [data-testid="conversation-row-sidebar"]');
+    const cutEl = sbList.querySelector('[data-index="4"]');
+    row1.setAttribute('data-subtext', 'Demo Project');
+    cutEl.setAttribute('style', 'position: absolute; transform: translateY(106px);');
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(sbParent.style.getPropertyValue('--ag-sb-pinned-height'), '106px', 'co-batched data-subtext does not swallow style translateY update');
+    assert.match(row1.querySelector('a[href]').getAttribute('title') || '', /所属项目：Demo Project/, 'updates project hover tooltip in same batch');
+
+    /* Unpinning all conversations cleanly collapses wrapper back to empty */
+    storeState.trajectorySummaries.summaries['c-1'].annotations.pinned = false;
+    storeState.trajectorySummaries.summaries['c-2'].annotations.pinned = false;
+    storeState.trajectorySummaries.indexes.pinned = {};
+    sbList.innerHTML = `
+      <div data-index="0" style="position: sticky; top: 0px;">
+        <div data-testid="section-header" data-title="Projects"><span>Projects</span><button data-testid="sidebar-add-project-button">+</button></div>
+      </div>
+    `;
+    for (const fn of listeners) fn();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'empty', 'collapses back to empty after last chat is unpinned');
+  } finally {
+    window.__agClaudeUxDispose();
+    window.close();
+  }
+});
+
