@@ -4675,3 +4675,499 @@ test('[Empty Project Thinking Effort] newly created project with zero conversati
   }
 });
 
+test('[Projects IME Composition] Projects search & folder search preserve input node during IME composition and filter on compositionend', { skip: skipDom }, async () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const dom = new JSDOM(
+    `<!doctype html><html><body><div id="root"><div class="bg-sidebar"><div data-testid="sidebar-navigation-items"><button data-testid="automations-button">Automations</button><button data-testid="customizations-button">Customizations</button></div><div data-testid="conversation-list-sidebar"><div></div></div></div></div></body></html>`,
+    { url: 'http://127.0.0.1:49321/projects', runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  let renameCalls = 0;
+  let resolveListContexts = null;
+
+  const state = {
+    sidebarProjects: {
+      projects: [
+        { id: 'proj-plan', name: '项目规划', folderUris: [pathToFileURL('/tmp/proj-plan').href], archived: false },
+        { id: 'proj-docs', name: '文档整理', folderUris: [pathToFileURL('/tmp/proj-docs').href], archived: false }
+      ]
+    },
+    trajectorySummaries: { summaries: {}, indexes: { sidebar: [], pinned: [] } }
+  };
+  const fakeStore = {
+    getState: () => state,
+    subscribe: () => () => {},
+    dispatch: () => {}
+  };
+  const fakePm = {
+    updateProject: async () => {
+      renameCalls += 1;
+    },
+    deleteProject: async () => {}
+  };
+  const sidebarBgEl = doc.querySelector('.bg-sidebar');
+  sidebarBgEl.__reactFiber$test = {
+    memoizedProps: { value: { core: { projectManagementService: fakePm } } },
+    return: null,
+    child: null,
+    sibling: null
+  };
+  const sbEl = doc.querySelector('[data-testid="conversation-list-sidebar"]');
+  sbEl.__reactFiber$test = {
+    memoizedProps: { sidebarStore: fakeStore },
+    return: null
+  };
+
+  window.__agProjectCall = async (method) => {
+    if (method === 'listContexts') {
+      return new Promise((resolve) => {
+        resolveListContexts = resolve;
+      });
+    }
+    if (method === 'readContext') {
+      return {
+        ok: true,
+        instructions: '',
+        files: [],
+        extraFolders: [{ name: '资料目录', absPath: '/tmp/proj-extra-zh' }],
+        scheduledTasks: []
+      };
+    }
+    return { ok: true };
+  };
+
+  window.ctx = {
+    dict: {},
+    modules: { i18n: true, claudeUxProjects: true, claudeUxHideSidebarProjects: false },
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+
+  try {
+    await new Promise((r) => setTimeout(r, 30));
+    const projNavBtn = doc.getElementById('ag-claude-projects-nav-btn');
+    assert.ok(projNavBtn, 'Projects nav button mounted');
+    projNavBtn.click();
+
+    const origInput = doc.getElementById('ag-proj-search-input');
+    assert.ok(origInput, 'Projects search input mounted');
+    origInput.focus();
+
+    /* 1. IME compositionstart + composing input must NOT destroy input or wipe grid */
+    origInput.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+    origInput.value = 'xiangmu';
+    const composingEv = new window.Event('input', { bubbles: true });
+    Object.defineProperty(composingEv, 'isComposing', { value: true });
+    origInput.dispatchEvent(composingEv);
+
+    assert.equal(doc.getElementById('ag-proj-search-input'), origInput, 'search input node preserved during IME input');
+    assert.equal(origInput.isConnected, true, 'search input stays connected during IME input');
+    assert.equal(doc.querySelectorAll('.ag-proj-card').length, 2, 'grid stays unfiltered while composing pinyin');
+
+    /* 2. Async listContexts resolving mid-composition must NOT destroy input or overwrite composing value */
+    assert.equal(typeof resolveListContexts, 'function', 'listContexts request pending');
+    resolveListContexts({
+      ok: true,
+      contexts: {
+        '/tmp/proj-plan': {
+          instructions: '',
+          files: [],
+          extraFolders: [{ name: '资料目录', absPath: '/tmp/proj-extra-zh' }],
+          scheduledTasks: [],
+          lastModifiedMs: Date.now()
+        }
+      },
+      projectMtimes: { 'proj-plan': Date.now() }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(doc.getElementById('ag-proj-search-input'), origInput, 'async context refresh preserves search input node');
+    assert.equal(origInput.value, 'xiangmu', 'async context refresh preserves in-progress IME text');
+
+    /* 3. compositionend commits Chinese text and filters grid in-place */
+    origInput.value = '项目';
+    origInput.dispatchEvent(new window.Event('compositionend', { bubbles: true }));
+    assert.equal(doc.getElementById('ag-proj-search-input'), origInput, 'search input node preserved on compositionend');
+    assert.equal(origInput.isConnected, true);
+    const filteredCards = Array.from(doc.querySelectorAll('.ag-proj-card')).map((c) => c.getAttribute('data-ag-proj-id'));
+    assert.deepEqual(filteredCards, ['proj-plan'], 'grid filters to matching Chinese project after compositionend');
+
+    /* 4. Clicking sort toggle preserves the search input node */
+    doc.querySelector('[data-ag-proj-sort]').click();
+    assert.equal(doc.getElementById('ag-proj-search-input'), origInput, 'sort toggle preserves search input node');
+
+    /* 5. Clearing search restores all cards and entering project exposes folder picker */
+    origInput.value = '';
+    origInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+    assert.equal(doc.querySelectorAll('.ag-proj-card').length, 2);
+
+    /* 6. Verify rename modal ignores IME Enter (keyCode === 229) */
+    doc.querySelector('[data-ag-proj-menu="proj-plan"]').click();
+    doc.querySelector('[data-ag-pm-act="rename"]').click();
+    const renameInput = doc.getElementById('ag-pm-rename-input');
+    assert.ok(renameInput, 'rename modal input mounted');
+    renameInput.value = '项目规划新';
+    renameInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+    const imeEnter = new window.KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true });
+    renameInput.dispatchEvent(imeEnter);
+    assert.equal(renameCalls, 0, 'IME Enter (keyCode 229) must not submit project rename modal');
+    assert.ok(doc.getElementById('ag-pm-rename-input'), 'rename modal stays open on IME Enter');
+    doc.querySelector('[data-ag-pm-close]').click();
+
+    /* 7. Enter project detail and test folder search IME composition */
+    doc.querySelector('[data-ag-proj-id="proj-plan"]').click();
+    await new Promise((r) => setTimeout(r, 30));
+    doc.querySelector('[data-ag-pd-folder-toggle]').click();
+    const origFm = doc.getElementById('ag-pd-fm-search-input');
+    assert.ok(origFm, 'folder search input mounted');
+    assert.equal(doc.querySelectorAll('.ag-pd-fm-item').length, 2, 'primary + extra Chinese folder rendered');
+    origFm.focus();
+    origFm.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+    origFm.value = 'ziliao';
+    const fmComposingEv = new window.Event('input', { bubbles: true });
+    Object.defineProperty(fmComposingEv, 'isComposing', { value: true });
+    origFm.dispatchEvent(fmComposingEv);
+    assert.equal(doc.getElementById('ag-pd-fm-search-input'), origFm, 'folder search node preserved during IME');
+    assert.equal(origFm.isConnected, true);
+    assert.equal(doc.querySelectorAll('.ag-pd-fm-item').length, 2, 'folder list stays unfiltered while composing');
+
+    origFm.value = '资料';
+    origFm.dispatchEvent(new window.Event('compositionend', { bubbles: true }));
+    assert.equal(doc.getElementById('ag-pd-fm-search-input'), origFm, 'folder search node preserved on compositionend');
+    assert.equal(origFm.isConnected, true);
+    const filteredFolders = Array.from(doc.querySelectorAll('.ag-pd-fm-item')).map((x) =>
+      x.getAttribute('data-ag-pd-select-folder')
+    );
+    assert.deepEqual(filteredFolders, ['/tmp/proj-extra-zh'], 'folder list filters to matching Chinese folder');
+
+    window.__agClaudeUxDispose();
+  } finally {
+    window.close();
+  }
+});
+
+test('[Projects Quick Drawer] Projects sits below Skills, defaults collapsed, sorts strictly by latest conversation, and supports inline chat jump / detail / new chat', { skip: skipDom }, async () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const dom = new JSDOM(
+    `<!doctype html><html><body><div id="root"><div class="bg-sidebar"><div data-testid="sidebar-navigation-items"><a data-testid="new-conversation-button" href="/">New chat</a><button data-testid="automations-button">Automations</button><a href="/customizations">Skills &amp; Customizations</a></div><div data-testid="conversation-list-sidebar"><div></div></div></div></div></body></html>`,
+    { url: 'http://127.0.0.1:49321/c/c-init', runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  const navigated = [];
+  const dispatched = [];
+  const listeners = new Set();
+
+  const state = {
+    sidebarProjects: {
+      projects: [
+        { id: 'proj-a', name: '项目甲', folderUris: [pathToFileURL('/tmp/proj-a').href], archived: false },
+        { id: 'proj-b', name: '项目乙', folderUris: [pathToFileURL('/tmp/proj-b').href], archived: false },
+        { id: 'proj-c', name: '项目丙', folderUris: [pathToFileURL('/tmp/proj-c').href], archived: false }
+      ]
+    },
+    trajectorySummaries: {
+      summaries: {
+        'c-b-pin': {
+          projectId: 'proj-b',
+          annotations: { title: '旧置顶对话' },
+          lastModifiedTime: { seconds: 100 },
+          status: 1
+        },
+        'c-b-new': {
+          projectId: 'proj-b',
+          annotations: { title: '最新未置顶对话' },
+          lastModifiedTime: { seconds: 500 },
+          status: 2
+        },
+        'c-c-mid': {
+          projectId: 'proj-c',
+          annotations: { title: '中等时间对话' },
+          lastModifiedTime: { seconds: 300 },
+          status: 1
+        },
+        'c-standalone': {
+          annotations: { title: '独立对话不应影响项目顺序' },
+          lastModifiedTime: { seconds: 9999 },
+          status: 1
+        }
+      },
+      indexes: {
+        sidebar: ['c-standalone', 'c-b-new', 'c-c-mid', 'c-b-pin'],
+        pinned: ['c-b-pin'],
+        byProject: {
+          'proj-a': [],
+          'proj-b': ['c-b-pin', 'c-b-new'],
+          'proj-c': ['c-c-mid']
+        }
+      }
+    }
+  };
+
+  const fakeStore = {
+    getState: () => state,
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispatch: (action) => {
+      dispatched.push(action);
+    }
+  };
+  const fakeRouter = {
+    state: { location: { pathname: '/c/c-init', search: {} } },
+    navigate: (arg) => navigated.push(arg)
+  };
+  const sbEl = doc.querySelector('[data-testid="conversation-list-sidebar"]');
+  sbEl.__reactFiber$test = {
+    memoizedProps: { sidebarStore: fakeStore, sidebarRouter: fakeRouter },
+    return: null
+  };
+
+  window.__agProjectCall = async (method) => {
+    if (method === 'listContexts') {
+      return {
+        ok: true,
+        contexts: {},
+        projectMtimes: { 'proj-a': Date.now(), 'proj-b': 1000, 'proj-c': 1000 }
+      };
+    }
+    return { ok: true, instructions: '', files: [], extraFolders: [], scheduledTasks: [] };
+  };
+
+  window.ctx = {
+    dict: {},
+    modules: { i18n: true, claudeUxProjects: true, claudeUxHideSidebarProjects: false },
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+
+  try {
+    await new Promise((r) => setTimeout(r, 30));
+
+    /* 1. Projects nav sits directly below Skills & Customizations */
+    const skillsLink = doc.querySelector('a[href="/customizations"]');
+    const projBtn = doc.getElementById('ag-claude-projects-nav-btn');
+    const drawer = doc.getElementById('ag-claude-projects-drawer');
+    assert.ok(projBtn, 'Projects nav button mounted');
+    assert.equal(skillsLink.nextElementSibling, projBtn, 'Projects nav sits directly below Skills & Customizations');
+    assert.ok(drawer, 'Projects quick drawer mounted');
+    assert.equal(projBtn.nextElementSibling, drawer, 'Quick drawer sits directly after Projects nav');
+
+    /* 2. Defaults collapsed on fresh load */
+    assert.equal(drawer.getAttribute('data-open'), 'false', 'quick drawer defaults to collapsed');
+    assert.equal(drawer.querySelectorAll('.ag-pqd-proj-row').length, 0, 'collapsed drawer renders zero rows');
+
+    /* 3. Clicking Projects main body opens tiled view without expanding drawer */
+    projBtn.click();
+    const tiledView = doc.getElementById('ag-claude-projects-view');
+    assert.equal(tiledView.getAttribute('data-open'), 'true', 'clicking main Projects button opens tiled overlay');
+    assert.equal(drawer.getAttribute('data-open'), 'false', 'drawer remains collapsed when clicking main Projects button');
+    projBtn.click(); // close tiled view
+    assert.equal(tiledView.getAttribute('data-open'), 'false');
+
+    /* 4. Clicking right chevron expands drawer without opening tiled view & persists pref */
+    const chevBtn = projBtn.querySelector('[data-ag-proj-drawer-toggle]');
+    assert.ok(chevBtn, 'right-side chevron toggle rendered');
+    chevBtn.click();
+    assert.equal(drawer.getAttribute('data-open'), 'true', 'clicking chevron opens quick drawer');
+    assert.equal(tiledView.getAttribute('data-open'), 'false', 'clicking chevron does NOT open tiled overlay');
+    assert.equal(window.localStorage.getItem('ag_claude_proj_drawer_open_v1'), '1', 'expanded preference persisted');
+
+    /* 5. Strict recent-chat-first ordering: proj-b (t=500 despite old pinned t=100) > proj-c (t=300) > proj-a (0 chats despite fresh folder mtime) */
+    const initialOrder = Array.from(drawer.querySelectorAll('.ag-pqd-proj-row')).map((r) => r.getAttribute('data-ag-pqd-proj'));
+    assert.deepEqual(initialOrder, ['proj-b', 'proj-c', 'proj-a'], 'projects sorted strictly by latest conversation timestamp');
+
+    /* 6. Clicking a project row expands its conversations ordered newest-first; clicking a chat navigates directly */
+    drawer.querySelector('[data-ag-pqd-proj="proj-b"]').click();
+    const chatIds = Array.from(drawer.querySelectorAll('.ag-pqd-chat-row')).map((c) => c.getAttribute('data-ag-pqd-chat'));
+    assert.deepEqual(chatIds, ['c-b-new', 'c-b-pin'], 'expanded chats sorted newest-first');
+    drawer.querySelector('[data-ag-pqd-chat="c-b-new"]').click();
+    assert.ok(navigated.some((n) => JSON.stringify(n).includes('c-b-new')), 'clicking inline chat navigates straight into conversation');
+
+    /* 7. Clicking trailing detail arrow opens Project Detail Workspace directly */
+    drawer.querySelector('[data-ag-pqd-detail="proj-c"]').click();
+    assert.equal(tiledView.getAttribute('data-open'), 'true', 'detail arrow opens Projects overlay');
+    assert.equal(tiledView.getAttribute('data-ag-pd-proj-id'), 'proj-c', 'detail arrow lands directly on target project');
+
+    /* 8. Clicking trailing + button starts new chat bound to that project */
+    drawer.querySelector('[data-ag-pqd-new="proj-a"]').click();
+    assert.ok(
+      dispatched.some((a) => a && a.type === 'newConvoResourceSelector/setLastSelectedProject' && a.payload === 'proj-a'),
+      'new chat button selects target project in Redux'
+    );
+    assert.ok(navigated.some((n) => n && n.to === '/' && n.search && n.search.project === 'proj-a'), 'navigates to Home with project query');
+
+    /* 9. Live Redux update promotes project with newest conversation to #1 */
+    state.trajectorySummaries.summaries['c-c-latest'] = {
+      projectId: 'proj-c',
+      annotations: { title: '刚刚发出的新消息' },
+      lastModifiedTime: { seconds: 900 },
+      status: 2
+    };
+    state.trajectorySummaries.indexes.sidebar.unshift('c-c-latest');
+    state.trajectorySummaries.indexes.byProject['proj-c'].push('c-c-latest');
+    listeners.forEach((fn) => fn());
+    await new Promise((r) => setTimeout(r, 130));
+    const promotedOrder = Array.from(drawer.querySelectorAll('.ag-pqd-proj-row')).map((r) => r.getAttribute('data-ag-pqd-proj'));
+    assert.deepEqual(promotedOrder, ['proj-c', 'proj-b', 'proj-a'], 'live Redux update promotes project with newest conversation to #1');
+
+    /* 10. Clean disposal removes both nav button and quick drawer */
+    window.__agClaudeUxDispose();
+    assert.equal(doc.getElementById('ag-claude-projects-nav-btn'), null, 'nav button removed on dispose');
+    assert.equal(doc.getElementById('ag-claude-projects-drawer'), null, 'quick drawer removed on dispose');
+  } finally {
+    window.close();
+  }
+});
+
+test('[Performance Hardening] removes high-cost global :has() selectors, skips steady-state reflows & redundant dataset writes, batches i18n, and prevents quota BFS penetration', { skip: skipDom }, async () => {
+  const css = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
+  const runtimeJsSrc = fs.readFileSync(path.join(REPO, 'core', 'runtime.js'), 'utf8');
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+
+  /* 1. Verify high-cost global :has() and pre * selectors are gone */
+  assert.doesNotMatch(css, /div:has\(>\s*\[data-testid="settings-sidebar"\]\)/, 'no global div:has(settings-sidebar)');
+  assert.doesNotMatch(css, /div:has\(>\s*div\s*>\s*\[data-testid="settings-sidebar"\]\)/, 'no global div:has(> div > settings-sidebar)');
+  assert.doesNotMatch(css, /\[data-main-content-body\]:not\(:has\(\[data-browser-hole="true"\]\)\)/, 'no subtree :has(browser-hole) on main content body');
+  assert.doesNotMatch(css, /html:has\(>\s*body\.dark\)/, 'no html:has(> body.dark)');
+  assert.doesNotMatch(css, /:is\(code,\s*pre,\s*pre \*,/, 'no pre * inside 8-ancestor monospace rule');
+
+  /* 2. Verify runtime.js ensureMetricsPill(false) skips clientWidth/offsetWidth layout reads once mounted */
+  {
+    const dom = new JSDOM(
+      `<!doctype html><html><body><div id="antigravity.agentSidePanelInputBox"><div class="agy-composer-footer"><div class="flex min-w-0 flex-1 items-center"><button data-testid="model-selector-trigger">Model</button></div><div><button data-testid="send-button">Send</button></div></div></div></body></html>`,
+      { url: 'http://127.0.0.1:49321/c/11111111-1111-1111-1111-111111111111', runScripts: 'outside-only' }
+    );
+    const { window } = dom;
+    const doc = window.document;
+    window.__APP_CONFIG__ = { productName: 'antigravity' };
+    Object.defineProperty(doc, 'hidden', { configurable: true, value: false });
+    const footer = doc.querySelector('.agy-composer-footer');
+    let clientWidthReads = 0;
+    Object.defineProperty(footer, 'clientWidth', {
+      configurable: true,
+      get() {
+        clientWidthReads += 1;
+        return 640;
+      }
+    });
+    const boot = {
+      version: 'test-perf',
+      enabled: true,
+      os: 'darwin',
+      modules: { i18n: false, metrics: true, customCss: false, customJs: false },
+      config: {},
+      dict: {},
+      baseCss: '',
+      customCss: '',
+      customJs: ''
+    };
+    try {
+      window.eval(runtimeJsSrc.replace('__AG_BOOT_PAYLOAD__', JSON.stringify(boot)));
+      const afterMountReads = clientWidthReads;
+      assert.ok(afterMountReads >= 1, 'initial mount measures footer width once');
+      window.__ag_ensure_metrics_pill_fn(false);
+      window.__ag_ensure_metrics_pill_fn(false);
+      assert.equal(clientWidthReads, afterMountReads, 'steady-state ensureMetricsPill(false) performs zero layout width reads');
+    } finally {
+      if (window.__ag_metrics_route_watcher) window.clearInterval(window.__ag_metrics_route_watcher);
+      if (Array.isArray(window.__ag_cleanup_fns)) window.__ag_cleanup_fns.forEach((c) => c());
+      window.close();
+    }
+  }
+
+  /* 3. Verify Settings root tagging, sidebar dataset idempotency, i18n fast chat skip, and quota BFS cooldown */
+  {
+    const dom = new JSDOM(
+      `<!doctype html><html><body><div id="root"><div class="bg-sidebar"><div data-testid="conversation-list-sidebar"><div><div data-index="0" style="transform: translateY(0px)"><div data-testid="section-header" data-title="Pinned">Pinned</div></div><div data-index="1" style="transform: translateY(28px)"><div data-testid="section-header" data-title="Projects"><button data-testid="sidebar-add-project-button">+</button></div></div></div></div></div><div id="antigravity.agentSidePanelInputBox"><div class="flex min-w-0 flex-1 items-center"><div><button data-testid="model-selector-trigger">Model</button></div></div></div><div data-markdown-root="true"><p id="stream-p">Settings</p></div><div role="dialog" id="settings-dlg"><div data-testid="settings-sidebar"><div><button data-testid="settings-nav-item-Appearance">Appearance</button></div></div><div><div class="max-w-3xl"></div></div></div></div></body></html>`,
+      { url: 'http://127.0.0.1:49321/c/11111111-1111-1111-1111-111111111111', runScripts: 'outside-only' }
+    );
+    const { window } = dom;
+    const doc = window.document;
+
+    /* Spy on #root child fiber access to prove quota BFS is NOT re-run when userTier is missing */
+    let rootBfsTouches = 0;
+    const fakeQuotaSvc = { retrieveUserQuotaSummary: async () => ({ groups: [] }) };
+    const inputBox = doc.getElementById('antigravity.agentSidePanelInputBox');
+    inputBox.__reactFiber$test = {
+      memoizedProps: { quotaSvc: fakeQuotaSvc },
+      return: null
+    };
+    const rootEl = doc.getElementById('root');
+    const rootFiber = { memoizedProps: {} };
+    Object.defineProperty(rootFiber, 'child', {
+      get() {
+        rootBfsTouches += 1;
+        return null;
+      }
+    });
+    rootEl.__reactFiber$test = rootFiber;
+
+    window.ctx = {
+      dict: { Settings: '设置', Appearance: '外观' },
+      modules: {
+        i18n: true,
+        claudeUxContextRing: true,
+        claudeUxHideSidebarProjects: true,
+        claudeUxProjects: false,
+        claudeUxOverviewPanel: false
+      },
+      onCleanup: () => {}
+    };
+    window.eval(customJsSrc);
+
+    try {
+      await new Promise((r) => setTimeout(r, 35));
+
+      /* 3a. Settings dialog tagged with data-ag-settings-root="1" */
+      const settingsDlg = doc.getElementById('settings-dlg');
+      assert.equal(settingsDlg.getAttribute('data-ag-settings-root'), '1', 'Settings dialog tagged with data-ag-settings-root');
+
+      /* 3b. Sidebar dataset writes are idempotent (0 attribute mutations on steady-state second pass) */
+      const sbList = doc.querySelector('[data-testid="conversation-list-sidebar"] > div');
+      let datasetMutCount = 0;
+      const mo = new window.MutationObserver((muts) => {
+        for (const m of muts) {
+          if (m.attributeName === 'data-ag-cut-idx' || m.attributeName === 'data-ag-pinned-h') datasetMutCount += 1;
+        }
+      });
+      mo.observe(sbList, { attributes: true });
+      /* Trigger another sync via harmless attribute flip on tool button or wait for frame */
+      const dummy = doc.createElement('div');
+      doc.body.appendChild(dummy);
+      dummy.remove();
+      await new Promise((r) => setTimeout(r, 110));
+      mo.disconnect();
+      assert.equal(datasetMutCount, 0, 'steady-state sync does not rewrite data-ag-cut-idx / data-ag-pinned-h');
+
+      /* 3c. i18n fast-skips chat markdown mutations while translating new UI chrome on next frame */
+      const streamP = doc.getElementById('stream-p');
+      streamP.firstChild.nodeValue = 'Appearance';
+      const chromeBtn = doc.createElement('button');
+      chromeBtn.id = 'late-chrome-btn';
+      chromeBtn.textContent = 'Settings';
+      doc.body.appendChild(chromeBtn);
+      await new Promise((r) => setTimeout(r, 45));
+      assert.equal(streamP.textContent, 'Appearance', 'chat markdown text is skipped by i18n observer');
+      assert.equal(chromeBtn.textContent, '设置', 'newly mounted UI chrome is translated via rAF batch');
+
+      /* 3d. Quota discovery does not re-walk #root BFS when service is cached and userTier is absent */
+      const bfsAfterInit = rootBfsTouches;
+      const ring = doc.getElementById('ag-claude-ctx-ring');
+      assert.ok(ring, 'context ring mounted');
+      ring.dispatchEvent(new window.Event('pointerenter'));
+      await new Promise((r) => setTimeout(r, 20));
+      ring.dispatchEvent(new window.Event('pointerenter'));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(rootBfsTouches, bfsAfterInit, 'cached quota service skips #root BFS during 30s tier-rescan cooldown');
+
+      /* 3e. Dispose cleans up data-ag-settings-root */
+      window.__agClaudeUxDispose();
+      assert.equal(settingsDlg.hasAttribute('data-ag-settings-root'), false, 'data-ag-settings-root cleaned on dispose');
+    } finally {
+      window.close();
+    }
+  }
+});
+

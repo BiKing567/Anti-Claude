@@ -1319,13 +1319,11 @@ test('projects workspace: 3-level Claude Projects flow (grid -> detail page with
   h.window.__t.syncStepStream();
   await settle(h);
 
-  /* 1. Verify placement strictly between Automations and Skills */
-  const autoBtn = h.doc.querySelector('[data-testid="automations-button"]');
+  /* 1. Verify placement directly below Skills & Customizations */
   const skillsLink = h.doc.querySelector('a[href="/customizations"]');
   const projBtn = h.doc.getElementById('ag-claude-projects-nav-btn');
   assert.ok(projBtn, 'Projects nav button mounted');
-  assert.equal(autoBtn.nextElementSibling, projBtn, 'Projects nav sits directly after Automations');
-  assert.equal(projBtn.nextElementSibling, skillsLink, 'Projects nav sits directly before Skills & Customizations');
+  assert.equal(skillsLink.nextElementSibling, projBtn, 'Projects nav sits directly after Skills & Customizations');
   assert.ok(projBtn.querySelector('svg path[d*="M5.25 2.75"]'), 'renders Claude stacked-box SVG icon');
 
   /* 1b. Verify unified Claude-style sidebar: native Projects & standalone Conversations hidden, Pinned kept to exact height, unified Recents mixes all project & standalone chats below */
