@@ -2352,6 +2352,10 @@
   let prefStoreUnsub = null;
   let fallbackExecutorModelVal = 0;
   let cachedExecutorRoleBaseIds = null;
+  let cachedOrchestratorRoleBaseIds = null;
+  let cachedNativeOrchPlanners = null;
+  let cachedNativeOrchExecutors = null;
+  let cachedNativeOrchDefaultPlanner = null;
   let executorRolesFetchInFlight = false;
   let executorRolesLastTryTs = 0;
 
@@ -2482,6 +2486,100 @@
     return planners[0];
   }
 
+  function stripModelEffortSuffix(id) {
+    return String(id || '').replace(/-(low|medium|high|xhigh|max)$/i, '');
+  }
+
+  function buildRoleFilteredOptions(modelOptions, roleBaseIds) {
+    if (!Array.isArray(modelOptions) || !modelOptions.length || !Array.isArray(roleBaseIds) || !roleBaseIds.length) {
+      return [];
+    }
+    const roleSet = new Set(roleBaseIds);
+    const matched = modelOptions.filter(
+      (o) =>
+        o &&
+        !o.disabled &&
+        !o.isCustom &&
+        o.value !== undefined &&
+        o.value !== 0 &&
+        o.label &&
+        !isOrchestratorModelOpt(o) &&
+        o.modelId &&
+        roleSet.has(stripModelEffortSuffix(o.modelId))
+    );
+    if (!matched.length) return [];
+    return matched
+      .map((opt, idx) => ({ opt, idx, rank: roleBaseIds.indexOf(stripModelEffortSuffix(opt.modelId)) }))
+      .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+      .map((x) => x.opt);
+  }
+
+  function inferFallbackOrchestratorPlanners(modelOptions) {
+    if (!Array.isArray(modelOptions) || !modelOptions.length) return [];
+    const orchOpts = modelOptions.filter((o) => o && !o.disabled && isOrchestratorModelOpt(o));
+    if (!orchOpts.length) return [];
+    const hints = [];
+    for (const o of orchOpts) {
+      const m = String(o.label || '').match(/\(([^)]+)\)/);
+      const token = m && m[1] ? m[1].trim().toLowerCase() : '';
+      if (token && !hints.includes(token)) hints.push(token);
+    }
+    if (!hints.length) return [];
+    const nonOrch = modelOptions.filter(
+      (o) => o && !o.disabled && !o.isCustom && o.value !== undefined && o.value !== 0 && o.label && !isOrchestratorModelOpt(o)
+    );
+    const out = [];
+    const seenVals = new Set();
+    for (const hint of hints) {
+      const re = new RegExp(`\\b${hint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      for (const opt of nonOrch) {
+        if (seenVals.has(opt.value)) continue;
+        const parsed = parseModelLabelEffort(opt.label);
+        if (!parsed.effort) continue;
+        if (re.test(parsed.baseName) || (opt.modelId && opt.modelId.toLowerCase().includes(hint))) {
+          seenVals.add(opt.value);
+          out.push(opt);
+        }
+      }
+    }
+    return out;
+  }
+
+  function pickDefaultPlannerOpt(planners) {
+    if (!Array.isArray(planners) || !planners.length) return null;
+    try {
+      const ps = discoverPrefStore();
+      if (ps) {
+        const prefVal = Number(ps.getState().getPrefValue('orchestratorModel'));
+        if (Number.isFinite(prefVal) && prefVal > 0) {
+          const byPref = planners.find((p) => p && p.value === prefVal);
+          if (byPref) return byPref;
+        }
+      }
+    } catch {}
+    if (cachedNativeOrchDefaultPlanner) {
+      const def = cachedNativeOrchDefaultPlanner;
+      const byDef = planners.find(
+        (p) =>
+          p &&
+          ((def.value !== undefined && p.value === def.value) ||
+            (def.modelId && p.modelId === def.modelId) ||
+            (def.label && p.label === def.label))
+      );
+      if (byDef) return byDef;
+    }
+    const firstBase = parseModelLabelEffort(planners[0].label).baseName;
+    const firstFamOpts = planners.filter((p) => p && parseModelLabelEffort(p.label).baseName === firstBase);
+    const highOpt = firstFamOpts.find((p) => /^high$/i.test(parseModelLabelEffort(p.label).effort));
+    if (highOpt) return highOpt;
+    if (firstFamOpts.length > 1) {
+      const wrapped = firstFamOpts.map((opt) => ({ effort: parseModelLabelEffort(opt.label).effort, opt }));
+      sortFamilyVariants(wrapped);
+      return wrapped[wrapped.length - 1].opt;
+    }
+    return planners[0];
+  }
+
   function buildReduxModelSelectorApi() {
     try {
       const { store } = resolveProjectsStoreAndBindings();
@@ -2527,6 +2625,25 @@
         modelOptions[0];
       const orchMap = (st && st.modelSelection && st.modelSelection.orchestratorByConversation) || {};
       const draftOrchModel = orchMap[''] !== undefined ? orchMap[''] : 0;
+      if (
+        (!Array.isArray(cachedNativeOrchPlanners) || !cachedNativeOrchPlanners.length) &&
+        !Array.isArray(cachedOrchestratorRoleBaseIds)
+      ) {
+        ensureOrchestratorRolesLoaded();
+      }
+      const orchestratorPlanners =
+        Array.isArray(cachedNativeOrchPlanners) && cachedNativeOrchPlanners.length > 0
+          ? cachedNativeOrchPlanners.filter((o) => o && !o.disabled && o.label)
+          : Array.isArray(cachedOrchestratorRoleBaseIds) && cachedOrchestratorRoleBaseIds.length > 0
+            ? buildRoleFilteredOptions(modelOptions, cachedOrchestratorRoleBaseIds)
+            : inferFallbackOrchestratorPlanners(modelOptions);
+      const orchestratorExecutors =
+        Array.isArray(cachedNativeOrchExecutors) && cachedNativeOrchExecutors.length > 0
+          ? cachedNativeOrchExecutors.filter((o) => o && !o.disabled && o.label)
+          : Array.isArray(cachedExecutorRoleBaseIds) && cachedExecutorRoleBaseIds.length > 0
+            ? buildRoleFilteredOptions(modelOptions, cachedExecutorRoleBaseIds)
+            : [];
+      const orchestratorDefaultPlanner = pickDefaultPlannerOpt(orchestratorPlanners);
       return {
         isReduxFallback: true,
         modelOptions,
@@ -2534,6 +2651,9 @@
         selectedModel,
         open: false,
         setIsOpen: () => {},
+        orchestratorPlanners,
+        orchestratorExecutors,
+        ...(orchestratorDefaultPlanner ? { orchestratorDefaultPlanner } : {}),
         orchestratorPick: {
           model: draftOrchModel,
           select: (modelVal) => {
@@ -2568,6 +2688,18 @@
     const nativeBtn = document.querySelector('button[data-testid="model-selector-trigger"]');
     const isValidApi = (obj) =>
       Boolean(obj && typeof obj === 'object' && typeof obj.setSelectedModel === 'function' && Array.isArray(obj.modelOptions) && obj.modelOptions.length > 0);
+    const cacheNativeOrchLists = (api) => {
+      if (!api || typeof api !== 'object') return;
+      if (Array.isArray(api.orchestratorPlanners) && api.orchestratorPlanners.length > 0) {
+        cachedNativeOrchPlanners = api.orchestratorPlanners.slice();
+      }
+      if (Array.isArray(api.orchestratorExecutors) && api.orchestratorExecutors.length > 0) {
+        cachedNativeOrchExecutors = api.orchestratorExecutors.slice();
+      }
+      if (api.orchestratorDefaultPlanner) {
+        cachedNativeOrchDefaultPlanner = api.orchestratorDefaultPlanner;
+      }
+    };
     const readNativeApi = (btn) => {
       if (!btn) return null;
       const fk = Object.keys(btn).find((k) => k.startsWith('__reactFiber$'));
@@ -2576,15 +2708,19 @@
       for (let i = 0; i < 28 && f; i++, f = f.return) {
         const p = f.memoizedProps;
         if (!p) continue;
-        if (isValidApi(p.value)) return p.value;
+        if (isValidApi(p.value)) {
+          cacheNativeOrchLists(p.value);
+          return p.value;
+        }
         if (!fallback && isValidApi(p)) fallback = p;
       }
+      if (fallback) cacheNativeOrchLists(fallback);
       return fallback;
     };
 
     if (isProjectTrigger) {
-      const reduxApi = buildReduxModelSelectorApi();
       const nativeApi = readNativeApi(nativeBtn);
+      const reduxApi = buildReduxModelSelectorApi();
       if (reduxApi) {
         if (nativeApi) {
           const reduxPick = reduxApi.orchestratorPick;
@@ -2603,11 +2739,20 @@
                   }
                 }
               : undefined;
+          const mergedPlanners =
+            Array.isArray(nativeApi.orchestratorPlanners) && nativeApi.orchestratorPlanners.length > 0
+              ? nativeApi.orchestratorPlanners
+              : reduxApi.orchestratorPlanners;
+          const mergedExecutors =
+            Array.isArray(nativeApi.orchestratorExecutors) && nativeApi.orchestratorExecutors.length > 0
+              ? nativeApi.orchestratorExecutors
+              : reduxApi.orchestratorExecutors;
           return {
             ...reduxApi,
-            orchestratorPlanners: nativeApi.orchestratorPlanners,
+            orchestratorPlanners: mergedPlanners,
+            orchestratorExecutors: mergedExecutors,
             orchestratorPlannerIndex: nativeApi.orchestratorPlannerIndex,
-            orchestratorDefaultPlanner: nativeApi.orchestratorDefaultPlanner,
+            orchestratorDefaultPlanner: nativeApi.orchestratorDefaultPlanner || reduxApi.orchestratorDefaultPlanner,
             ...(mergedPick ? { orchestratorPick: mergedPick } : {}),
             setSelectedModel: (opt) => {
               reduxApi.setSelectedModel(opt);
@@ -2705,7 +2850,7 @@
   }
 
   function formatProjectComposerModelParts(api) {
-    const resolvedApi = api || buildReduxModelSelectorApi() || discoverModelSelectorApi();
+    const resolvedApi = api || discoverModelSelectorApi(document.getElementById('ag-pd-model-btn')) || buildReduxModelSelectorApi();
     if (resolvedApi) {
       const cat = buildModelCatalog(resolvedApi);
       if (cat.activeFamily) {
@@ -3040,18 +3185,35 @@
   }
 
   function ensureOrchestratorRolesLoaded(api) {
-    if (api && Array.isArray(api.orchestratorExecutors) && api.orchestratorExecutors.length > 0) {
-      return;
+    if (api && typeof api === 'object') {
+      if (Array.isArray(api.orchestratorPlanners) && api.orchestratorPlanners.length > 0) {
+        cachedNativeOrchPlanners = api.orchestratorPlanners.slice();
+      }
+      if (Array.isArray(api.orchestratorExecutors) && api.orchestratorExecutors.length > 0) {
+        cachedNativeOrchExecutors = api.orchestratorExecutors.slice();
+      }
+      if (api.orchestratorDefaultPlanner) {
+        cachedNativeOrchDefaultPlanner = api.orchestratorDefaultPlanner;
+      }
+      if (
+        Array.isArray(api.orchestratorPlanners) &&
+        api.orchestratorPlanners.length > 0 &&
+        Array.isArray(api.orchestratorExecutors) &&
+        api.orchestratorExecutors.length > 0
+      ) {
+        return;
+      }
     }
-    if (
-      typeof window === 'object' &&
-      window &&
-      Array.isArray(window.__ag_test_executor_roles)
-    ) {
-      cachedExecutorRoleBaseIds = window.__ag_test_executor_roles.filter((s) => typeof s === 'string');
-      return;
+    if (typeof window === 'object' && window) {
+      if (Array.isArray(window.__ag_test_orchestrator_roles)) {
+        cachedOrchestratorRoleBaseIds = window.__ag_test_orchestrator_roles.filter((s) => typeof s === 'string');
+      }
+      if (Array.isArray(window.__ag_test_executor_roles)) {
+        cachedExecutorRoleBaseIds = window.__ag_test_executor_roles.filter((s) => typeof s === 'string');
+        return;
+      }
     }
-    if (Array.isArray(cachedExecutorRoleBaseIds)) return;
+    if (Array.isArray(cachedOrchestratorRoleBaseIds) && Array.isArray(cachedExecutorRoleBaseIds)) return;
     const now = Date.now();
     if (executorRolesFetchInFlight || now - executorRolesLastTryTs < 3000) return;
 
@@ -3095,13 +3257,26 @@
           const rawStr = hit && hit.payload && hit.payload.value;
           if (typeof rawStr === 'string' && rawStr) {
             const parsed = JSON.parse(rawStr);
+            let updated = false;
+            if (
+              parsed &&
+              Array.isArray(parsed.orchestrators) &&
+              parsed.orchestrators.every((s) => typeof s === 'string')
+            ) {
+              cachedOrchestratorRoleBaseIds = parsed.orchestrators.slice();
+              updated = true;
+            }
             if (
               parsed &&
               Array.isArray(parsed.executors) &&
               parsed.executors.every((s) => typeof s === 'string')
             ) {
               cachedExecutorRoleBaseIds = parsed.executors.slice();
+              updated = true;
+            }
+            if (updated) {
               if (modelPopoverOpen) renderModelPopovers();
+              syncProjectDetailModelTrigger();
             }
           }
         })
@@ -10332,7 +10507,9 @@
           : `${activeFolder.name} (+${extraFolders.length})`
         : activeFolder.name;
 
-    const modelParts = formatProjectComposerModelParts(buildReduxModelSelectorApi() || discoverModelSelectorApi());
+    const modelParts = formatProjectComposerModelParts(
+      discoverModelSelectorApi(document.getElementById('ag-pd-model-btn')) || buildReduxModelSelectorApi()
+    );
 
     const chatsHtml = project.chats.length
       ? project.chats
@@ -14261,6 +14438,10 @@
     cachedModelTriggerRect = null;
     cachedActiveSubRowTop = null;
     cachedExecutorRoleBaseIds = null;
+    cachedOrchestratorRoleBaseIds = null;
+    cachedNativeOrchPlanners = null;
+    cachedNativeOrchExecutors = null;
+    cachedNativeOrchDefaultPlanner = null;
     executorRolesFetchInFlight = false;
     executorRolesLastTryTs = 0;
     teardownProjectsWorkspace({ forceCloseAllModals: true });

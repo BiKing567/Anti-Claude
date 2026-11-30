@@ -4534,3 +4534,144 @@ test('Overview Review shortcut tile replaces icon slot with in-flow diff stats i
   );
 });
 
+test('[Empty Project Thinking Effort] newly created project with zero conversations & no native composer still unlocks Orchestrator thinking effort', { skip: skipDom }, async () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const dom = new JSDOM(
+    `<!doctype html><html><body><div id="root"><div class="bg-sidebar"><div data-testid="sidebar-navigation-items"><button data-testid="automations-button">Automations</button><button data-testid="customizations-button">Customizations</button></div><div data-testid="conversation-list-sidebar"><div></div></div></div></div></body></html>`,
+    { url: 'http://127.0.0.1:49321/projects', runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  const dispatched = [];
+  const state = {
+    sidebarProjects: {
+      projects: [{ id: 'proj-empty', name: 'Demo Empty Project', folderUris: ['file:///Users/demo/empty-proj'] }]
+    },
+    trajectorySummaries: { summaries: {}, indexes: { sidebar: [], pinned: [] } },
+    modelSelection: {
+      default: { model: 1537 },
+      orchestratorByConversation: {}
+    },
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { label: 'Gemini 4 Neon (Low)', modelId: 'gemini-4-neon-low', value: 1534, disabled: false },
+          { label: 'Gemini 4 Neon (Medium)', modelId: 'gemini-4-neon-medium', value: 1533, disabled: false },
+          { label: 'Gemini 4 Neon (High)', modelId: 'gemini-4-neon-high', value: 1532, disabled: false },
+          { label: 'Gemini 4 Neon (XHigh)', modelId: 'gemini-4-neon-xhigh', value: 1535, disabled: false },
+          { label: 'Gemini 4 Carbon (Low)', modelId: 'gemini-4-carbon-low', value: 1438, disabled: false },
+          { label: 'Gemini 4 Carbon (Medium)', modelId: 'gemini-4-carbon-medium', value: 1437, disabled: false },
+          { label: 'Gemini 4 Carbon (High)', modelId: 'gemini-4-carbon-high', value: 1427, disabled: false },
+          { label: 'Claude Opus 5.5 (High)', modelId: 'claude-opus-5-5-high', value: 1402, disabled: false },
+          { label: 'Gemini 4 Hydrogen (High)', modelId: 'gemini-4-hydrogen-high', value: 1525, disabled: false },
+          { label: 'Orchestrator (Neon)', modelId: 'gemini-pro-orchestrator-neon', value: 1537, disabled: false },
+          { label: 'Orchestrator (Carbon)', modelId: 'gemini-pro-orchestrator', value: 1667, disabled: false }
+        ]
+      }
+    }
+  };
+  const fakeStore = {
+    getState: () => state,
+    subscribe: () => () => {},
+    dispatch: (action) => {
+      dispatched.push(action);
+      if (action && action.type === 'modelSelection/orchestratorModelPicked') {
+        state.modelSelection.orchestratorByConversation[''] = action.payload.model;
+      } else if (action && action.type === 'modelSelection/modelPicked') {
+        state.modelSelection.default = { model: action.payload.model };
+      }
+    }
+  };
+  const lsClient = {
+    getMendelFlags: async () => ({
+      experimentConfig: {
+        experiments: [
+          {
+            keyString: 'orchestrator-model-roles',
+            payload: {
+              value: JSON.stringify({
+                orchestrators: ['gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'],
+                executors: ['gemini-4-neon', 'gemini-4-hydrogen']
+              })
+            }
+          }
+        ]
+      }
+    })
+  };
+  const rootEl = doc.getElementById('root');
+  rootEl.__reactFiber$test = {
+    memoizedProps: { value: { lsClient } },
+    child: null,
+    sibling: null
+  };
+  const sbEl = doc.querySelector('[data-testid="conversation-list-sidebar"]');
+  sbEl.__reactFiber$test = {
+    memoizedProps: { sidebarStore: fakeStore },
+    return: null
+  };
+
+  window.ctx = {
+    dict: {},
+    modules: { i18n: true, claudeUxModelMenu: true, claudeUxProjects: true, claudeUxHideSidebarProjects: false },
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+
+  try {
+    await new Promise((r) => setTimeout(r, 30));
+    /* Zero native model triggers in DOM */
+    assert.equal(doc.querySelector('button[data-testid="model-selector-trigger"]'), null);
+
+    /* Open Projects Workspace and click the brand-new empty project */
+    const projNavBtn = doc.getElementById('ag-claude-projects-nav-btn');
+    assert.ok(projNavBtn, 'Projects nav button mounted');
+    projNavBtn.click();
+    const card = doc.querySelector('[data-ag-proj-id="proj-empty"]');
+    assert.ok(card, 'empty project card rendered');
+    card.click();
+
+    /* Immediately (even before Mendel resolves) fallback planner inference keeps pill & Thinking effort unlocked */
+    const pdModelBtn = doc.getElementById('ag-pd-model-btn');
+    assert.ok(pdModelBtn, 'Project detail model trigger mounted');
+    assert.match(pdModelBtn.textContent, /Orchestrator · Gemini 4 Neon/, 'button displays resolved Orchestrator planner family');
+    assert.match(pdModelBtn.textContent, /High/, 'button displays active effort instead of bare Orchestrator (Neon)');
+
+    pdModelBtn.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    const mainPop = doc.getElementById('ag-claude-model-popover');
+    const subPop = doc.getElementById('ag-claude-model-subpop');
+    assert.equal(mainPop.getAttribute('data-open'), 'true');
+    const effortRow = mainPop.querySelector('[data-ag-cm-subtrigger="effort"]');
+    assert.ok(effortRow, 'Thinking effort row rendered');
+    assert.notEqual(effortRow.getAttribute('data-disabled'), 'true', 'Thinking effort must NOT be disabled/Fixed on empty project');
+    assert.match(effortRow.textContent, /High/, 'Thinking effort shows active tier instead of 固定');
+
+    /* Open Thinking effort submenu and switch to Extra (XHigh = 1535) */
+    effortRow.click();
+    assert.equal(subPop.getAttribute('data-open'), 'true');
+    const xhighBtn = subPop.querySelector('[data-ag-cm-effort="XHigh"]');
+    assert.ok(xhighBtn, 'XHigh / Extra effort option is selectable');
+    xhighBtn.click();
+    await new Promise((r) => setTimeout(r, 45));
+
+    assert.equal(
+      state.modelSelection.orchestratorByConversation[''],
+      1535,
+      'selecting effort dispatches modelSelection/orchestratorModelPicked for draft conversation'
+    );
+    assert.match(pdModelBtn.textContent, /Extra/, 'Project detail model trigger updates to Extra');
+
+    /* Re-open and verify More models exposes both Orchestrators and Executor model */
+    pdModelBtn.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+    mainPop.querySelector('[data-ag-cm-subtrigger="more"]').click();
+    assert.ok(subPop.querySelector('[data-ag-cm-more-family="Orchestrator · Gemini 4 Carbon"]'), 'More models lists Orchestrator planners');
+    assert.ok(subPop.querySelector('[data-ag-cm-tritrigger="executor"]'), 'More models exposes Executor model row even without native trigger');
+
+    window.__agClaudeUxDispose();
+  } finally {
+    window.close();
+  }
+});
+
