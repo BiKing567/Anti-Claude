@@ -5171,3 +5171,138 @@ test('[Performance Hardening] removes high-cost global :has() selectors, skips s
   }
 });
 
+test('[v2.37.0 Compatibility] Overview cards layout, native custom theme auto-yield, context indicator dedup & i18n', async () => {
+  const { JSDOM } = await import('jsdom');
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const customCssSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
+  const runtimeJsSrc = fs.readFileSync(path.join(REPO, 'core', 'runtime.js'), 'utf8');
+  const i18nDict = JSON.parse(fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8'));
+
+  /* 1. Verify v2.37.0 i18n coverage & CSS/runtime native-theme gating */
+  for (const key of ['Feeds', 'Sidecars', 'End Voice mode', 'Start Live Chat', 'End Live chat', 'Custom Theme', 'Customize Theme', 'Artifact Width']) {
+    assert.equal(typeof i18nDict[key], 'string', `i18n.json must include "${key}"`);
+    assert.ok(i18nDict[key].length > 0);
+  }
+  assert.match(customCssSrc, /html:not\(\[data-ag-native-theme="1"\]\)\[data-ag-theme-mode="light"\]/);
+  assert.match(customCssSrc, /html:not\(\[data-ag-native-theme="1"\]\)\[data-ag-theme-mode="dark"\]/);
+  assert.match(customCssSrc, /html\[data-ag-native-theme="1"\]\s*\[data-testid="overview-panel"\]\[data-ag-ov-enhanced="1"\]/);
+  assert.match(runtimeJsSrc, /:not\(\[data-ag-native-theme="1"\]\)/);
+  assert.match(runtimeJsSrc, /data-ag-native-theme/);
+
+  /* 2. Live JSDOM test: Overview cards layout + CustomThemeSeeds auto-yield + contextUsageIndicatorEnabled dedup */
+  const dom = new JSDOM(
+    `<!doctype html><html data-ag-theme-mode="light"><body>
+      <div id="root">
+        <div id="antigravity.agentSidePanelInputBox" data-testid="agent-input-box">
+          <div class="flex min-w-0 flex-1 items-center">
+            <div><button data-testid="model-selector-trigger">Gemini 4 Neon High</button></div>
+          </div>
+        </div>
+        <div data-testid="overview-panel" data-layout="cards" class="flex flex-auto w-full min-h-0 flex-col">
+          <div class="flex flex-col overflow-y-auto outline-none scrollbar-none w-full">
+            <div data-testid="overview-panel-host-header">Plugin Header</div>
+            <section data-testid="overview-panel-overview-card">
+              <div class="group flex items-center">
+                <button data-testid="overview-panel-overview-toggle"><span>Overview</span></button>
+                <button data-testid="overview-panel-customize-trigger">Customize</button>
+              </div>
+              <div class="flex flex-col gap-px">
+                <button data-testid="overview-panel-row-review"><svg></svg><span class="agy-hover-label">Review</span></button>
+                <button data-testid="overview-panel-row-files"><svg></svg><span class="agy-hover-label">Files</span></button>
+                <button data-testid="overview-panel-row-terminal"><svg></svg><span class="agy-hover-label">Terminal</span></button>
+                <button data-testid="overview-panel-row-plugins"><svg></svg><span class="agy-hover-label">Plugins</span></button>
+              </div>
+            </section>
+            <div class="native-tail">Background tasks</div>
+          </div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1:41234/c/test-237', runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  window.requestAnimationFrame = (cb) => setTimeout(() => cb(Date.now()), 0);
+  window.cancelAnimationFrame = (id) => clearTimeout(id);
+
+  /* Mock native CustomThemeSeeds + ThemeMode providers */
+  const seedsState = { light: {}, dark: {} };
+  const seedListeners = new Set();
+  const modeListeners = new Set();
+  window.__ag_test_theme_providers = {
+    customThemeSeedsProvider: {
+      getState: () => seedsState,
+      onDidChange: (fn) => { seedListeners.add(fn); return { dispose: () => seedListeners.delete(fn) }; }
+    },
+    themeModeProvider: {
+      getState: () => (doc.documentElement.getAttribute('data-ag-theme-mode') === 'dark' ? 3 : 2),
+      onDidChange: (fn) => { modeListeners.add(fn); return { dispose: () => modeListeners.delete(fn) }; }
+    }
+  };
+
+  /* Mock native prefStore with contextUsageIndicatorEnabled */
+  const prefs = { contextUsageIndicatorEnabled: false };
+  const prefListeners = new Set();
+  window.__ag_test_pref_store = {
+    getState: () => ({
+      getPrefValue: (k) => prefs[k],
+      setPrefValue: (k, v) => { prefs[k] = v; }
+    }),
+    onDidChange: (fn) => { prefListeners.add(fn); return { dispose: () => prefListeners.delete(fn) }; }
+  };
+
+  window.eval(
+    `(function(ctx){ ${customJsSrc} })({ config: { modules: { i18n: false, claudeUxOverviewPanel: true, claudeUxContextRing: true } }, onCleanup: () => {} });`
+  );
+
+  try {
+    await new Promise((r) => setTimeout(r, 40));
+
+    /* 2a. Overview cards layout compatibility */
+    const ovPanel = doc.querySelector('[data-testid="overview-panel"]');
+    const hostHdr = doc.querySelector('[data-testid="overview-panel-host-header"]');
+    const ovCard = doc.querySelector('[data-testid="overview-panel-overview-card"]');
+    const innerRows = doc.querySelector('[data-testid="overview-panel-row-review"]').parentElement;
+    assert.equal(ovPanel.getAttribute('data-ag-ov-enhanced'), '1');
+    assert.equal(hostHdr.getAttribute('data-ag-ov-host-header'), '1', 'host header kept above cards');
+    assert.equal(ovCard.getAttribute('data-ag-ov-card-shell'), '1', 'cards shell marked separately');
+    assert.equal(ovCard.hasAttribute('data-ag-ov-shortcuts'), false, 'cards shell must NOT become a 4-col grid');
+    assert.equal(innerRows.getAttribute('data-ag-ov-shortcuts'), '1', 'only inner shortcut row container becomes 4-tile grid');
+    assert.ok(doc.getElementById('ag-claude-ov-sections'), 'Overview sections mounted inside cards scroll body');
+
+    /* 2b. Native custom theme auto-yield */
+    assert.equal(doc.documentElement.hasAttribute('data-ag-native-theme'), false, 'empty seeds keep Claude palette active');
+    seedsState.light = { preset: 'Nord Light' };
+    for (const fn of seedListeners) fn();
+    assert.equal(doc.documentElement.getAttribute('data-ag-native-theme'), '1', 'light preset yields Claude palette automatically');
+
+    doc.documentElement.setAttribute('data-ag-theme-mode', 'dark');
+    doc.body.classList.add('dark');
+    for (const fn of modeListeners) fn();
+    assert.equal(doc.documentElement.hasAttribute('data-ag-native-theme'), false, 'switching to dark mode with empty dark seed restores Claude dark palette');
+
+    seedsState.dark = { background: '#181825' };
+    for (const fn of seedListeners) fn();
+    assert.equal(doc.documentElement.getAttribute('data-ag-native-theme'), '1', 'dark custom background seed yields Claude dark palette');
+
+    /* 2c. Native contextUsageIndicatorEnabled anti-duplication */
+    assert.ok(doc.getElementById('ag-claude-ctx-ring'), 'composer context ring mounts when native indicator is off');
+    prefs.contextUsageIndicatorEnabled = true;
+    for (const fn of prefListeners) fn();
+    assert.equal(doc.getElementById('ag-claude-ctx-ring'), null, 'composer context ring steps aside when native indicator is enabled');
+    prefs.contextUsageIndicatorEnabled = false;
+    for (const fn of prefListeners) fn();
+    assert.ok(doc.getElementById('ag-claude-ctx-ring'), 'composer context ring remounts when native indicator is turned back off');
+
+    /* 2d. Clean teardown */
+    window.__agClaudeUxDispose();
+    assert.equal(doc.documentElement.hasAttribute('data-ag-native-theme'), false, 'data-ag-native-theme removed on dispose');
+    assert.equal(hostHdr.hasAttribute('data-ag-ov-host-header'), false, 'host header attr removed on dispose');
+    assert.equal(ovCard.hasAttribute('data-ag-ov-card-shell'), false, 'card shell attr removed on dispose');
+    assert.equal(innerRows.hasAttribute('data-ag-ov-shortcuts'), false, 'inner shortcuts attr removed on dispose');
+  } finally {
+    window.close();
+  }
+});
+
+
