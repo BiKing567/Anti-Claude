@@ -1795,3 +1795,150 @@ test('customizations layout enhancement: mounts category tabs, frames skills lis
   assert.equal(h.doc.getElementById('ag-cust-agent-actions'), null);
   h.close();
 });
+
+test('turnEndFold: keeps live work unfolded, folds preceding process blocks at turn end, and respects mutual exclusion', { skip }, () => {
+  const mkFinishedTurn = (workedLabel, finalText) => `
+    <h6 class="sr-only">Agent responded</h6>
+    <div>
+      <div class="flex flex-row"><div data-testid="thinking-collapsible-trigger">Thought for 4s</div><p>Checking files first...</p></div>
+      <div class="relative"><button data-testid="worked-for-collapsible" aria-expanded="false">${workedLabel}</button><div><span>Tool step</span></div></div>
+      <div class="px-2 py-1"><p>Almost done, wrapping up.</p></div>
+      <div class="px-2 py-1"><div class="prose">${finalText}</div></div>
+    </div>
+    <div data-testid="turn-cards-container">1 file changed</div>
+  `;
+  const mkQaTurn = (answerText) => `
+    <h6 class="sr-only">Agent responded</h6>
+    <div>
+      <div class="flex flex-row"><div data-testid="thinking-collapsible-trigger">Thought for 2s</div><div class="prose">${answerText}</div></div>
+    </div>
+  `;
+  const mkToolOnlyTurn = () => `
+    <h6 class="sr-only">Agent responded</h6>
+    <div>
+      <div class="flex flex-row"><div data-testid="thinking-collapsible-trigger">Thought for 1s</div></div>
+      <div class="relative"><button data-testid="worked-for-collapsible" aria-expanded="false">Worked for 12s</button><div><span>Tool step</span></div></div>
+    </div>
+  `;
+  const mkRunningTurn = () => `
+    <h6 class="sr-only">Agent working</h6>
+    <div>
+      <div class="flex flex-row"><div data-testid="thinking-collapsible-trigger">Thinking</div><p>Inspecting logs now...</p></div>
+      <div class="relative"><button data-testid="worked-for-collapsible" aria-expanded="true">Working for 5s</button><div><span>Running</span></div></div>
+    </div>
+  `;
+
+  const html = pane(
+    [
+      mkFinishedTurn('Worked for 1m', 'All checks passed.'),
+      mkQaTurn('Pure Q&A answer stays visible.'),
+      mkToolOnlyTurn(),
+      mkRunningTurn()
+    ],
+    { generating: true }
+  );
+
+  const h = mount(html, { modules: { claudeUxStepUnfold: false, claudeUxTurnEndFold: true } });
+  const turns = h.doc.querySelectorAll('[data-testid="agent-response"]');
+
+  /* Turn 0: finished with tools + final answer -> folds 3 preceding blocks into .ag-turn-proc-bar */
+  const t0Bar = turns[0].querySelector('.ag-turn-proc-bar');
+  assert.ok(t0Bar, 'mounts process toggle bar on finished tool turn');
+  assert.equal(t0Bar.getAttribute('aria-expanded'), 'false');
+  assert.match(t0Bar.textContent, /Worked for 1m · Show process/);
+  assert.equal(turns[0].querySelectorAll('[data-ag-proc-hidden="true"]').length, 3, 'hides thinking/narration, worked-for, and transition blocks');
+  assert.equal(turns[0].querySelector('.prose').closest('[data-ag-proc-hidden="true"]'), null, 'final answer stays visible');
+
+  /* Clicking toggle bar expands all 3 process blocks and expands inner worked-for-collapsible */
+  let workedClicks = 0;
+  const workedBtn0 = turns[0].querySelector('button[data-testid="worked-for-collapsible"]');
+  workedBtn0.addEventListener('click', () => {
+    workedClicks += 1;
+    const cur = workedBtn0.getAttribute('aria-expanded') === 'true';
+    workedBtn0.setAttribute('aria-expanded', cur ? 'false' : 'true');
+  });
+  t0Bar.click();
+  assert.equal(t0Bar.getAttribute('aria-expanded'), 'true');
+  assert.match(t0Bar.textContent, /Worked for 1m · Hide process/);
+  assert.equal(turns[0].querySelectorAll('[data-ag-proc-hidden="true"]').length, 0);
+  assert.equal(turns[0].querySelectorAll('[data-ag-proc-hidden="false"]').length, 3);
+  assert.equal(workedClicks, 1);
+
+  /* Clicking again collapses everything back */
+  t0Bar.click();
+  assert.equal(t0Bar.getAttribute('aria-expanded'), 'false');
+  assert.equal(turns[0].querySelectorAll('[data-ag-proc-hidden="true"]').length, 3);
+  assert.equal(workedClicks, 2);
+
+  /* Turn 1: pure Q&A without tools -> untouched */
+  assert.equal(turns[1].querySelector('.ag-turn-proc-bar'), null, 'pure Q&A turn gets no process fold bar');
+  assert.equal(turns[1].querySelectorAll('[data-ag-proc-hidden="true"]').length, 0);
+
+  /* Turn 2: tool-only turn with no trailing answer -> not hidden */
+  assert.equal(turns[2].querySelector('.ag-turn-proc-bar'), null, 'tool-only turn without trailing answer stays visible');
+  assert.equal(turns[2].querySelectorAll('[data-ag-proc-hidden="true"]').length, 0);
+
+  /* Turn 3: actively working turn -> stays unfolded during execution */
+  assert.equal(turns[3].querySelector('.ag-turn-proc-bar'), null, 'working turn must not collapse while running');
+  assert.equal(turns[3].querySelectorAll('[data-ag-proc-hidden="true"]').length, 0);
+
+  /* Once Turn 3 finishes and gains a final answer, syncStepStream folds its process */
+  turns[3].querySelector('h6').textContent = 'Agent responded';
+  const cancelBtn = h.doc.querySelector('button[data-testid="input-cancel-button"]');
+  if (cancelBtn) cancelBtn.remove();
+  const ansWrap = h.doc.createElement('div');
+  ansWrap.className = 'px-2 py-1';
+  ansWrap.innerHTML = '<div class="prose">Done!</div>';
+  turns[3].querySelector('h6').nextElementSibling.appendChild(ansWrap);
+  h.window.__t.syncStepStream();
+  assert.ok(turns[3].querySelector('.ag-turn-proc-bar'), 'folds turn as soon as final answer completes');
+  assert.equal(turns[3].querySelectorAll('[data-ag-proc-hidden="true"]').length, 2);
+
+  /* Clean disposal removes all fold bars and hidden attributes */
+  h.cleanups.forEach((fn) => fn());
+  assert.equal(h.doc.querySelectorAll('.ag-turn-proc-bar, [data-ag-proc-hidden]').length, 0);
+  h.close();
+
+  /* Mutual exclusion: when both claudeUxStepUnfold and claudeUxTurnEndFold are true, stepUnfold wins */
+  const h2 = mount(pane([mkFinishedTurn('Worked for 1m', 'Done.')]), {
+    modules: { claudeUxStepUnfold: true, claudeUxTurnEndFold: true }
+  });
+  assert.equal(h2.doc.querySelector('.ag-turn-proc-bar'), null, 'stepUnfold overrides turnEndFold when both are enabled');
+  assert.equal(h2.doc.querySelectorAll('[data-ag-proc-hidden="true"]').length, 0);
+  h2.cleanups.forEach((fn) => fn());
+  h2.close();
+});
+
+test('turnEndFold: Settings UI toggles claudeUxTurnEndFold and claudeUxStepUnfold mutually exclusively', { skip }, () => {
+  const settingsHtml = `
+    <div data-testid="settings-dialog">
+      <div data-testid="settings-sidebar">
+        <button data-testid="settings-nav-item-Appearance">Appearance</button>
+      </div>
+      <div data-testid="settings-content"><div>Panel</div></div>
+    </div>
+  `;
+  const h = mount(settingsHtml, { modules: { claudeUxStepUnfold: true, claudeUxTurnEndFold: false } });
+  const navBtn = h.doc.getElementById('ag-claude-ux-settings-nav')?.querySelector('button');
+  assert.ok(navBtn, 'UI Enhancements settings nav mounted');
+  navBtn.click();
+  const panel = h.doc.getElementById('ag-claude-ux-settings-panel');
+  const stepUnfoldSw = panel.querySelector('[data-ag-cux-switch="claudeUxStepUnfold"]');
+  const turnEndFoldSw = panel.querySelector('[data-ag-cux-switch="claudeUxTurnEndFold"]');
+  assert.ok(stepUnfoldSw && turnEndFoldSw, 'both switches rendered');
+  assert.equal(stepUnfoldSw.getAttribute('aria-checked'), 'true');
+  assert.equal(turnEndFoldSw.getAttribute('aria-checked'), 'false');
+
+  /* Enabling turnEndFold automatically disables stepUnfold */
+  turnEndFoldSw.click();
+  assert.equal(turnEndFoldSw.getAttribute('aria-checked'), 'true');
+  assert.equal(stepUnfoldSw.getAttribute('aria-checked'), 'false');
+
+  /* Re-enabling stepUnfold automatically disables turnEndFold */
+  stepUnfoldSw.click();
+  assert.equal(stepUnfoldSw.getAttribute('aria-checked'), 'true');
+  assert.equal(turnEndFoldSw.getAttribute('aria-checked'), 'false');
+
+  h.cleanups.forEach((fn) => fn());
+  h.close();
+});

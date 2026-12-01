@@ -5,9 +5,9 @@
  * 2. Adds smooth 190ms collapse transition when React unmounts finished `tool-group-collapsible` panels.
  * 3. Attaches orbiting official-blue dots + live `1s / 2s...` elapsed timer exclusively to the actively executing step row.
  *
- * Feature switches (user/config.json -> "modules", all default true):
- *   claudeUxStepUnfold, claudeUxCollapseAnimation, claudeUxRunningTimer,
- *   claudeUxContextRing, claudeUxModelMenu
+ * Feature switches (user/config.json -> "modules", all default true unless noted):
+ *   claudeUxStepUnfold, claudeUxTurnEndFold (default false), claudeUxCollapseAnimation,
+ *   claudeUxRunningTimer, claudeUxContextRing, claudeUxModelMenu
  */
 (function () {
   const CFG_ROOT = (typeof ctx !== 'undefined' && ctx && (ctx.config || ctx)) || {};
@@ -68,6 +68,7 @@
   const FEAT = {
     i18n: effectiveModBool('i18n', false),
     stepUnfold: effectiveModBool('claudeUxStepUnfold', true),
+    turnEndFold: effectiveModBool('claudeUxTurnEndFold', false),
     collapseAnim: effectiveModBool('claudeUxCollapseAnimation', true),
     runningTimer: effectiveModBool('claudeUxRunningTimer', true),
     contextRing: effectiveModBool('claudeUxContextRing', true),
@@ -882,6 +883,172 @@
     if (document.documentElement) document.documentElement.removeAttribute('data-ag-native-theme');
   }
 
+  const turnProcExpandedKeys = new Set();
+  const TURN_PROC_KEYS_MAX = 120;
+  const SVG_PROC_CHEVRON =
+    '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>';
+
+  function rememberTurnProcExpanded(key, expanded) {
+    if (!key) return;
+    if (turnProcExpandedKeys.has(key)) turnProcExpandedKeys.delete(key);
+    if (expanded) {
+      turnProcExpandedKeys.add(key);
+      if (turnProcExpandedKeys.size > TURN_PROC_KEYS_MAX) {
+        turnProcExpandedKeys.delete(turnProcExpandedKeys.keys().next().value);
+      }
+    }
+  }
+
+  function clearTurnProcFold(turnEl) {
+    if (!turnEl) return;
+    turnEl.querySelectorAll('[data-ag-proc-hidden]').forEach((el) => el.removeAttribute('data-ag-proc-hidden'));
+    turnEl.querySelectorAll('.ag-turn-proc-bar').forEach((el) => el.remove());
+  }
+
+  function clearAllTurnProcFolds() {
+    document.querySelectorAll('[data-ag-proc-hidden]').forEach((el) => el.removeAttribute('data-ag-proc-hidden'));
+    document.querySelectorAll('.ag-turn-proc-bar').forEach((el) => el.remove());
+  }
+
+  function onTurnProcBarClick(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    const bar = e.currentTarget;
+    const key = bar && bar._agTurnKey;
+    const turnEl = bar && bar._agTurnEl;
+    if (!key || !turnEl) return;
+    const nextExpanded = !turnProcExpandedKeys.has(key);
+    rememberTurnProcExpanded(key, nextExpanded);
+    const workedBtn = turnEl.querySelector('button[data-testid="worked-for-collapsible"]');
+    if (workedBtn) {
+      userToggled.add(workedBtn);
+      const isWorkedOpen = workedBtn.getAttribute('aria-expanded') === 'true';
+      if (nextExpanded && !isWorkedOpen) workedBtn.click();
+      else if (!nextExpanded && isWorkedOpen) workedBtn.click();
+    }
+    syncCodexTurnFolding(collectPanes());
+  }
+
+  function isTurnBlockVisibleAnswer(el) {
+    if (!el) return false;
+    if (el.querySelector('button[data-testid="worked-for-collapsible"]')) return false;
+    const txt = (el.innerText || el.textContent || '').trim();
+    if (txt.length > 0) return true;
+    return Boolean(el.querySelector('pre, table, img, [data-markdown-root], [data-testid="planner-response-text"]'));
+  }
+
+  function syncSingleTurnProcFold(turnEl, isTurnBusy) {
+    if (!turnEl) return;
+    const h6 = turnEl.querySelector(':scope > h6.sr-only, :scope > h6');
+    const origMap = window.__ag_orig_text_map;
+    const rawH6 =
+      (origMap && h6 && h6.firstChild && origMap.get(h6.firstChild) && origMap.get(h6.firstChild).origRaw) ||
+      (h6 && h6.textContent) ||
+      '';
+    if (isTurnBusy || AGENT_WORKING_H6_RE.test(rawH6.trim())) {
+      clearTurnProcFold(turnEl);
+      return;
+    }
+    const body = h6 ? h6.nextElementSibling : null;
+    if (!body) {
+      clearTurnProcFold(turnEl);
+      return;
+    }
+    const blocks = Array.from(body.children).filter((el) => !el.classList.contains('ag-turn-proc-bar'));
+    let lastWorkedIdx = -1;
+    for (let j = 0; j < blocks.length; j++) {
+      if (
+        blocks[j].querySelector(
+          'button[data-testid="worked-for-collapsible"], [data-testid="tool-group-collapsible"], [data-testid="ephemeral-tool-status"]'
+        )
+      ) {
+        lastWorkedIdx = j;
+      }
+    }
+    if (lastWorkedIdx === -1) {
+      clearTurnProcFold(turnEl);
+      return;
+    }
+    let lastAnswerIdx = -1;
+    for (let j = blocks.length - 1; j > lastWorkedIdx; j--) {
+      if (isTurnBlockVisibleAnswer(blocks[j])) {
+        lastAnswerIdx = j;
+        break;
+      }
+    }
+    if (lastAnswerIdx <= lastWorkedIdx) {
+      clearTurnProcFold(turnEl);
+      return;
+    }
+
+    const workedBtn = blocks[lastWorkedIdx].querySelector('button[data-testid="worked-for-collapsible"]');
+    const workedText = workedBtn ? workedBtn.textContent.replace(/\s+/g, ' ').trim() : '';
+    const labelBase = workedText || L('过程详情', 'Process');
+    const finalHead = (blocks[lastAnswerIdx].textContent || '').trim().slice(0, 64);
+    const key = `${labelBase}|${finalHead}`;
+    const expanded = turnProcExpandedKeys.has(key);
+
+    for (let j = 0; j < blocks.length; j++) {
+      if (j < lastAnswerIdx) {
+        const val = expanded ? 'false' : 'true';
+        if (blocks[j].getAttribute('data-ag-proc-hidden') !== val) {
+          blocks[j].setAttribute('data-ag-proc-hidden', val);
+        }
+      } else if (blocks[j].hasAttribute('data-ag-proc-hidden')) {
+        blocks[j].removeAttribute('data-ag-proc-hidden');
+      }
+    }
+
+    let bar = body.querySelector(':scope > .ag-turn-proc-bar');
+    if (!bar) {
+      bar = document.createElement('button');
+      bar.type = 'button';
+      bar.className = 'ag-turn-proc-bar';
+      bar.setAttribute('data-ag-i18n-ignore', '1');
+      bar.addEventListener('click', onTurnProcBarClick);
+      body.insertBefore(bar, body.firstChild);
+    }
+    bar._agTurnKey = key;
+    bar._agTurnEl = turnEl;
+    const nextExpStr = expanded ? 'true' : 'false';
+    if (bar.getAttribute('aria-expanded') !== nextExpStr) {
+      bar.setAttribute('aria-expanded', nextExpStr);
+    }
+    const desiredText = expanded
+      ? `${labelBase} · ${L('收起过程', 'Hide process')}`
+      : `${labelBase} · ${L('查看过程', 'Show process')}`;
+    let span = bar.querySelector('span');
+    if (!span) {
+      bar.innerHTML = `${SVG_PROC_CHEVRON}<span></span>`;
+      span = bar.querySelector('span');
+    }
+    if (span && span.textContent !== desiredText) {
+      span.textContent = desiredText;
+    }
+  }
+
+  function syncCodexTurnFolding(panes) {
+    if (disposed || !FEAT.turnEndFold || FEAT.stepUnfold) {
+      clearAllTurnProcFolds();
+      return;
+    }
+    const seen = new Set();
+    for (const p of panes || []) {
+      if (!p || !p.root) continue;
+      const paneBusy =
+        Boolean(p.inputBox && p.inputBox.querySelector('button[data-testid="input-cancel-button"]')) ||
+        paneHasWorkingHeading(p.root);
+      const turns = p.root.querySelectorAll('[data-testid="agent-response"]');
+      for (let i = 0; i < turns.length; i++) {
+        seen.add(turns[i]);
+        syncSingleTurnProcFold(turns[i], paneBusy && i === turns.length - 1);
+      }
+    }
+    for (const t of document.querySelectorAll('[data-testid="agent-response"]')) {
+      if (!seen.has(t)) syncSingleTurnProcFold(t, false);
+    }
+  }
+
   function syncStepStream(fromObserver = false) {
     rafPending = false;
     if (disposed) return;
@@ -911,6 +1078,7 @@
     syncStepRowsHasToolsAttr();
     if (FEAT.collapseAnim) captureOpenToolPanels();
     const panes = collectPanes();
+    syncCodexTurnFolding(panes);
     syncRunningToolIndicators(panes);
     if (!fromObserver || lastSyncTs - lastPillSyncTs >= 240) {
       if (pillTrailingTimer) {
@@ -7474,6 +7642,14 @@
           'Keeps mid-turn narration and tool summaries inline instead of collapsing them at turn end'
         ],
         [
+          'claudeUxTurnEndFold',
+          'turnEndFold',
+          '回合结束收起全部过程（Codex 模式）',
+          'Collapse Process on Turn End (Codex Mode)',
+          '执行中保留实时汇报与步骤流；回合结束后自动将最终回答前的思考、旁白与工具栏收起为单行开关（开启后自动关闭「自动展开回合步骤折叠」）',
+          'Keeps live narration and steps visible while working; collapses preceding thinking, narration, and tool wrappers into a single toggle once the final answer arrives (automatically disables Auto-Expand Turn Steps)'
+        ],
+        [
           'claudeUxRunningTimer',
           'runningTimer',
           '运行中官方蓝旋转点与实时读秒',
@@ -7690,8 +7866,16 @@
           window.__ag_render_metrics(window.__ag_last_metrics);
         } catch {}
       }
-    } else if (featKey === 'stepUnfold' && !on) {
-      document.querySelectorAll('[data-ag-inline-stream]').forEach((el) => el.removeAttribute('data-ag-inline-stream'));
+    } else if (featKey === 'stepUnfold') {
+      if (on) {
+        clearAllTurnProcFolds();
+      } else {
+        document.querySelectorAll('[data-ag-inline-stream]').forEach((el) => el.removeAttribute('data-ag-inline-stream'));
+        syncCodexTurnFolding(collectPanes());
+      }
+    } else if (featKey === 'turnEndFold') {
+      if (!on) clearAllTurnProcFolds();
+      else syncCodexTurnFolding(collectPanes());
     } else if (featKey === 'runningTimer' && !on) {
       document.querySelectorAll('.ag-orbit-dots, .ag-elapsed-timer').forEach((n) => n.remove());
     } else if (featKey === 'inlineUndo' && !on) {
@@ -7772,8 +7956,18 @@
   }
 
   function setModuleOverride(modKey, featKey, nextBool) {
-    localModOverrides[modKey] = Boolean(nextBool);
-    FEAT[featKey] = Boolean(nextBool);
+    const val = Boolean(nextBool);
+    localModOverrides[modKey] = val;
+    FEAT[featKey] = val;
+    if (featKey === 'turnEndFold' && val && FEAT.stepUnfold) {
+      localModOverrides.claudeUxStepUnfold = false;
+      FEAT.stepUnfold = false;
+      applyImmediateFeatureEffects('stepUnfold', false);
+    } else if (featKey === 'stepUnfold' && val && FEAT.turnEndFold) {
+      localModOverrides.claudeUxTurnEndFold = false;
+      FEAT.turnEndFold = false;
+      applyImmediateFeatureEffects('turnEndFold', false);
+    }
     persistUiPrefsToDaemon();
     applyImmediateFeatureEffects(featKey, FEAT[featKey]);
     syncSettingsSwitchesUi();
@@ -15095,7 +15289,7 @@
   }
 
   const OWN_SEL =
-    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
+    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-proc-bar, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
   const CLASS_WATCH_SEL =
     '[id="antigravity.agentSidePanelInputBox"], [data-testid="tool-group-collapsible"], [data-testid="worked-for-collapsible"], [data-testid="progress-updates-collapsible"], [data-testid="ephemeral-tool-status"]';
 
@@ -15239,6 +15433,7 @@
     try {
       teardownCodeBlocks();
     } catch {}
+    clearAllTurnProcFolds();
     for (const id of pendingRafs) {
       if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
     }
