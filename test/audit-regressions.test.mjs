@@ -5724,3 +5724,139 @@ test('[HiDPI Sidebar & TurnEndFold Polish] fractional translateY ceils without c
     window.close();
   }
 });
+
+test('[Sidebar Unified Mode] scrolled-down virtual slice with sticky Conversations header does not trigger false pinned flicker', async () => {
+  const { JSDOM } = await import('jsdom');
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const coreDict = JSON.parse(fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8'));
+
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <div id="root">
+        <div id="sb-grand">
+          <div id="sb-parent">
+            <div data-testid="conversation-list-sidebar">
+              <div style="height: 2400px; position: relative;">
+                <div data-index="13" style="position: sticky; top: 0px;">
+                  <div data-testid="section-header" data-title="Conversations"><span>Conversations</span></div>
+                </div>
+                <div data-index="14" style="position: absolute; transform: translateY(450px);">
+                  <div data-testid="conversation-row-sidebar" data-pinned="false"><a href="/c/r-1" aria-label="Recent 1"></a><span>Recent 1</span></div>
+                </div>
+                <div data-index="15" style="position: absolute; transform: translateY(483px);">
+                  <div data-testid="conversation-row-sidebar" data-pinned="false"><a href="/c/r-2" aria-label="Recent 2"></a><span>Recent 2</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+
+  const { window } = dom;
+  const { document } = window;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const listeners = new Set();
+  const storeState = {
+    sidebarProjects: { projects: [{ id: 'proj-1', name: 'Demo Project', folderUris: [] }] },
+    trajectorySummaries: {
+      summaries: {
+        'r-1': { annotations: { title: 'Recent 1' }, lastModifiedTime: { seconds: nowSec - 10 }, trajectoryMetadata: { projectId: 'proj-1' }, status: 1 },
+        'r-2': { annotations: { title: 'Recent 2' }, lastModifiedTime: { seconds: nowSec - 20 }, trajectoryMetadata: { projectId: 'outside-of-project' }, status: 1 }
+      },
+      indexes: { pinned: {}, sidebar: { 'r-1': true, 'r-2': true } }
+    }
+  };
+  const sbParent = document.getElementById('sb-parent');
+  const sbScroll = document.querySelector('[data-testid="conversation-list-sidebar"]');
+  const sbList = sbScroll.firstElementChild;
+  sbScroll.scrollTop = 420;
+  sbList.__reactFiber$test = {
+    memoizedProps: {
+      sidebarStore: {
+        getState: () => storeState,
+        subscribe: (fn) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        }
+      },
+      sidebarRouter: { state: { location: { pathname: '/' } }, navigate: () => {} }
+    }
+  };
+
+  window.ctx = {
+    dict: coreDict,
+    modules: { i18n: true, claudeUxHideSidebarProjects: true },
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+
+  try {
+    await new Promise((r) => setTimeout(r, 35));
+    /* Case 1: 0 pinned chats + scrolled virtual slice [13..15] stays collapsed in empty mode */
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'empty', 'must stay empty when 0 pinned chats exist and virtual list is scrolled down');
+    assert.equal(sbParent.style.getPropertyValue('--ag-sb-pinned-height'), '0px', 'must not seed fallback pinned height from scrolled-past items');
+    assert.equal(sbList.dataset.agCutIdx, '0', 'must clamp cutIdx to 0 instead of 13');
+    assert.equal(sbScroll.scrollTop, 0, 'scroll lock resets scrolled native list back to top');
+    assert.deepEqual(
+      [13, 14, 15].map((i) => sbList.querySelector(`[data-index="${i}"]`).getAttribute('data-ag-sb-hide-proj') === '1'),
+      [true, true, true],
+      'hides sticky Conversations header and scrolled rows cleanly'
+    );
+
+    /* Case 2: At virtual top (idx 0) with 0 kept evidence and non-Projects header at idx > 0 stays empty */
+    sbList.innerHTML = `
+      <div data-index="0" style="position: absolute; transform: translateY(0px);"></div>
+      <div data-index="2" style="position: sticky; top: 0px;">
+        <div data-testid="section-header" data-title="Conversations"><span>Conversations</span></div>
+      </div>
+    `;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'empty', 'non-Projects header at idx > 0 without kept evidence stays empty');
+    assert.equal(sbParent.style.getPropertyValue('--ag-sb-pinned-height'), '0px');
+    assert.equal(sbList.dataset.agCutIdx, '0');
+
+    /* Case 3: With pinned chats in store, scrolled slice resets scrollTop without poisoning cutIdx, then recovers when top mounts */
+    delete sbList.dataset.agCutIdx;
+    delete sbList.dataset.agPinnedH;
+    storeState.trajectorySummaries.summaries['r-1'].annotations.pinned = true;
+    storeState.trajectorySummaries.indexes.pinned = { 'r-1': true };
+    delete storeState.trajectorySummaries.indexes.sidebar['r-1'];
+    sbScroll.scrollTop = 360;
+    sbList.innerHTML = `
+      <div data-index="13" style="position: sticky; top: 0px;">
+        <div data-testid="section-header" data-title="Conversations"><span>Conversations</span></div>
+      </div>
+      <div data-index="14" style="position: absolute; transform: translateY(450px);">
+        <div data-testid="conversation-row-sidebar" data-pinned="false"><a href="/c/r-2" aria-label="Recent 2"></a><span>Recent 2</span></div>
+      </div>
+    `;
+    for (const fn of listeners) fn();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sbScroll.scrollTop, 0, 'scrolls back to top before measuring pinned boundary when store has pinned chats');
+    assert.equal(sbList.dataset.agCutIdx, undefined, 'does not cache scrolled sticky header index 13 as cutIdx');
+
+    /* Once virtualizer mounts top slice [0..2] with 0px deadlock offsets, deadlock recovery still unlocks pinned section */
+    sbList.innerHTML = `
+      <div data-index="0" style="position: absolute; transform: translateY(0px);">
+        <div data-testid="section-header" data-title="Pinned"><div data-testid="pinned-section-header"><span>Pinned</span></div></div>
+      </div>
+      <div data-index="1" style="position: absolute; transform: translateY(0px);">
+        <div data-testid="conversation-row-sidebar" data-pinned="true"><a href="/c/r-1" aria-label="Recent 1"></a><span>Recent 1</span></div>
+      </div>
+      <div data-index="2" style="position: sticky; top: 0px;">
+        <div data-testid="section-header" data-title="Projects"><span>Projects</span><button data-testid="sidebar-add-project-button">+</button></div>
+      </div>
+    `;
+    for (const fn of listeners) fn();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'pinned', 'still recovers pinned section once top slice mounts');
+    assert.equal(sbList.dataset.agCutIdx, '2');
+    assert.ok(parseInt(sbParent.style.getPropertyValue('--ag-sb-pinned-height'), 10) >= 57);
+  } finally {
+    window.__agClaudeUxDispose();
+    window.close();
+  }
+});
