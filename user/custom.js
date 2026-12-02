@@ -748,8 +748,9 @@
   }
 
   function syncArchivedChatBannerRestoreBtn() {
-    const btns = document.querySelectorAll(
-      'div.rounded-2xl.bg-muted > button:not([data-ag-archived-restore-btn]), button.agy-button-xs:not([data-ag-archived-restore-btn])'
+    const scope = document.querySelector('[data-main-content-body]') || document;
+    const btns = scope.querySelectorAll(
+      'div.rounded-2xl.bg-muted > button:not([data-ag-archived-restore-btn]), div.bg-muted button.agy-button-xs:not([data-ag-archived-restore-btn])'
     );
     for (const btn of btns) {
       const label = String(btn.textContent || '').trim();
@@ -946,7 +947,7 @@
   function isTurnBlockVisibleAnswer(el) {
     if (!el) return false;
     if (el.querySelector('button[data-testid="worked-for-collapsible"]')) return false;
-    const txt = (el.innerText || el.textContent || '').trim();
+    const txt = (el.textContent || '').trim();
     if (txt.length > 0) return true;
     return Boolean(el.querySelector('pre, table, img, [data-markdown-root], [data-testid="planner-response-text"]'));
   }
