@@ -85,6 +85,7 @@ const ALLOWED_UI_MODULE_KEYS = new Set([
   'customCss',
   'customJs',
   'claudeUxStepUnfold',
+  'claudeUxTurnEndFold',
   'claudeUxCollapseAnimation',
   'claudeUxRunningTimer',
   'claudeUxContextRing',
