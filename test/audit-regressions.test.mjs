@@ -5305,4 +5305,93 @@ test('[v2.37.0 Compatibility] Overview cards layout, native custom theme auto-yi
   }
 });
 
+test('[Unified Sidebar Pinned Wheel Scroll] eliminates ScrollNode & overscroll-none trap on pinned conversation-list-sidebar so mouse wheel chains to outer sidebar scroller', { skip: skipDom }, async () => {
+  const customCssSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+
+  /* 1. Static CSS invariant checks */
+  const pinnedBlockMatch = customCssSrc.match(/\[data-ag-sb-unified="pinned"\]\s*\{([^}]+)\}/);
+  assert.ok(pinnedBlockMatch, 'CSS defines [data-ag-sb-unified="pinned"] block');
+  assert.match(pinnedBlockMatch[1], /overflow:\s*hidden\s*!important;/, 'keeps overflow: hidden fallback for older parsers');
+  assert.match(pinnedBlockMatch[1], /overflow:\s*clip\s*!important;/, 'uses overflow: clip to avoid creating a Blink ScrollNode');
+  assert.match(pinnedBlockMatch[1], /overscroll-behavior:\s*auto\s*!important;/, 'allows scroll chaining on pinned wrapper');
+
+  const listBlockMatch = customCssSrc.match(
+    /\[data-ag-sb-unified="pinned"\]\[data-testid="conversation-list-sidebar"\],\s*\[data-ag-sb-unified="pinned"\]\s+\[data-testid="conversation-list-sidebar"\]\s*\{([^}]+)\}/
+  );
+  assert.ok(listBlockMatch, 'CSS covers both direct and nested conversation-list-sidebar under unified pinned mode');
+  assert.match(listBlockMatch[1], /overflow:\s*clip\s*!important;/, 'uses overflow: clip on conversation-list-sidebar');
+  assert.match(listBlockMatch[1], /overscroll-behavior:\s*auto\s*!important;/, 'overrides native overscroll-none so wheel chains to outer scroller');
+  assert.match(listBlockMatch[1], /mask-image:\s*none\s*!important;/, 'removes mid-sidebar bottom fade mask on last pinned row');
+  assert.match(listBlockMatch[1], /-webkit-mask-image:\s*none\s*!important;/, 'removes -webkit-mask-image on last pinned row');
+
+  /* 2. Runtime DOM check against Antigravity v2.37 layout (outer scroller -> plugins + sbGrand -> sbParent -> conversation-list-sidebar) */
+  const dom = new JSDOM(
+    `<!doctype html><html><head><style>.overscroll-none{overscroll-behavior:none;}</style><style>${customCssSrc}</style></head><body>
+      <div class="h-full w-full flex flex-col pb-2 bg-sidebar">
+        <div class="px-2">
+          <a data-testid="new-conversation-button" href="/">New chat</a>
+          <button data-testid="automations-button">Automations</button>
+          <a href="/customizations">Skills &amp; Customizations</a>
+        </div>
+        <div class="flex-1 min-h-0 overflow-y-auto outline-none flex flex-col py-3" data-test-outer-scroll="1">
+          <div data-testid="plugins-section">Plugins</div>
+          <div class="w-full relative flex-1 min-h-0 h-full" data-test-sb-grand="1">
+            <div class="relative h-full w-full" data-test-sb-parent="1">
+              <div data-testid="conversation-list-sidebar" class="relative w-full h-full overflow-y-auto overscroll-none outline-none px-2" style="mask-image: linear-gradient(black calc(100% - 32px), transparent);">
+                <div class="w-full relative" style="height: 2115px;">
+                  <div data-index="0" style="position:absolute;transform:translateY(0px);"><div data-testid="section-header" data-title="Pinned">Pinned</div></div>
+                  <div data-index="1" style="position:absolute;transform:translateY(28px);"><div data-testid="conversation-row-sidebar" data-pinned="true"><a href="/c/pin-1">Pinned Chat 1</a></div></div>
+                  <div data-index="2" style="position:absolute;transform:translateY(120px);"><div data-testid="section-header"><span>Projects</span><button data-testid="sidebar-add-project-button"></button></div></div>
+                  <div data-index="3" style="position:absolute;transform:translateY(160px);"><div data-testid="conversation-row-sidebar"><a href="/c/rec-1">Recent Chat 1</a></div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1:49317/c/pin-1', runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sb = doc.querySelector('[data-testid="conversation-list-sidebar"]');
+  const sbParent = doc.querySelector('[data-test-sb-parent="1"]');
+  sb.firstElementChild.__reactFiber$sb = {
+    memoizedProps: {
+      sidebarStore: {
+        getState: () => ({
+          sidebarProjects: { projects: [] },
+          trajectorySummaries: {
+            summaries: {
+              'pin-1': { annotations: { title: 'Pinned Chat 1', pinned: true }, lastModifiedTime: { seconds: nowSec - 60 } },
+              'rec-1': { annotations: { title: 'Recent Chat 1' }, lastModifiedTime: { seconds: nowSec - 120 } }
+            }
+          }
+        }),
+        subscribe: () => () => {}
+      },
+      sidebarRouter: { state: { location: { pathname: '/c/pin-1' } }, navigate: () => {} }
+    }
+  };
+
+  window.eval(
+    `(function(ctx){ ${customJsSrc} })({ config: { modules: { i18n: false, claudeUxHideSidebarProjects: true, claudeUxRecentSection: true } }, onCleanup: () => {} });`
+  );
+
+  try {
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'pinned', 'marks pinned wrapper in unified mode');
+    assert.equal(sbParent.style.getPropertyValue('--ag-sb-pinned-height'), '120px', 'sets exact pinned height');
+    const cs = window.getComputedStyle(sb);
+    assert.equal(cs.getPropertyValue('overscroll-behavior'), 'auto', 'overrides overscroll-none on conversation-list-sidebar');
+    assert.equal(cs.getPropertyValue('mask-image'), 'none', 'clears mid-sidebar fade mask on conversation-list-sidebar');
+    window.__agClaudeUxDispose();
+  } finally {
+    window.close();
+  }
+});
+
+
 

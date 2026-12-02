@@ -2807,10 +2807,17 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-claude-folder-badge[da
   height: var(--ag-sb-pinned-height, auto) !important;
   min-height: 0 !important;
   overflow: hidden !important;
+  overflow: clip !important;
+  overscroll-behavior: auto !important;
 }
 
+[data-ag-sb-unified="pinned"][data-testid="conversation-list-sidebar"],
 [data-ag-sb-unified="pinned"] [data-testid="conversation-list-sidebar"] {
   overflow: hidden !important;
+  overflow: clip !important;
+  overscroll-behavior: auto !important;
+  mask-image: none !important;
+  -webkit-mask-image: none !important;
 }
 
 /* 侧栏顶部「置顶对话」统一为单行紧凑行高：隐藏「📁 所属项目」第二行，保持与「最近对话」一致（悬停仍可看所属项目） */
