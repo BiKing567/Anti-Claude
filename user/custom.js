@@ -746,6 +746,20 @@
     }
   }
 
+  function syncArchivedChatBannerRestoreBtn() {
+    const btns = document.querySelectorAll(
+      'div.rounded-2xl.bg-muted > button:not([data-ag-archived-restore-btn]), button.agy-button-xs:not([data-ag-archived-restore-btn])'
+    );
+    for (const btn of btns) {
+      const label = String(btn.textContent || '').trim();
+      if (label !== 'Restore' && label !== '恢复' && label !== 'Unarchive' && label !== '取消归档') continue;
+      const p = btn.parentElement;
+      const pText = String((p && p.textContent) || '');
+      if (!/This chat is archived|此对话已归档/i.test(pText)) continue;
+      btn.setAttribute('data-ag-archived-restore-btn', '1');
+    }
+  }
+
   let lastSyncTs = 0;
   let pendingSyncHasNonChatMut = true;
   /* ---- v2.37+ Native Custom Theme / Plugin Theme Auto-Yield ----
@@ -940,6 +954,7 @@
     if (runFullChrome) {
       syncNativeCustomThemeYield();
       syncBrowserHoleFlags();
+      syncArchivedChatBannerRestoreBtn();
       syncSidebarEnhancements();
       syncProjectsWorkspace();
       reconcileSettingsPanel();
@@ -5284,6 +5299,8 @@
     '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.3"/><path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7"/></svg>';
   const RECENT_ARCHIVE_SVG =
     '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="2.8" rx="0.8"/><path d="M3.2 5.8v6.4a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.8"/><path d="M6.4 8.8h3.2"/></svg>';
+  const RECENT_UNARCHIVE_SVG =
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="2.8" rx="0.8"/><path d="M3.2 5.8v6.4a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.8"/><path d="M8 11.2V7.2"/><path d="M6.3 8.8L8 7.1l1.7 1.7"/></svg>';
   const RECENT_TRASH_SVG =
     '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3.3a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.2"/><path d="M4.2 4.5l.7 8.1a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.7-8.1"/></svg>';
 
@@ -5292,6 +5309,7 @@
   let sidebarSyncTimer = 0;
   let cachedSidebarActionsCtx = null;
   let recentExpanded = false;
+  let recentShowArchived = false;
   let recentPageLimit = 50;
   let recentLastSig = '';
   let recentRenamingId = '';
@@ -5832,9 +5850,32 @@
     return hasIndexKey(idxPinned, id);
   }
 
+  function isSummaryArchived(id, summary, state) {
+    if (summary && summary.annotations && summary.annotations.archived) return true;
+    const idxArchived =
+      state && state.trajectorySummaries && state.trajectorySummaries.indexes && state.trajectorySummaries.indexes.archived;
+    return hasIndexKey(idxArchived, id);
+  }
+
+  function isSidebarArchivedSummary(id, summary, state) {
+    if (!id || !summary) return false;
+    if (!isSummaryArchived(id, summary, state)) return false;
+    if (summary.trajectoryMetadata && summary.trajectoryMetadata.parentConversationId) return false;
+    if (summary.trajectoryMetadata && summary.trajectoryMetadata.isBattleModeFork) return false;
+    if (
+      summary.trajectoryMetadata &&
+      summary.trajectoryMetadata.sourceMetadata &&
+      summary.trajectoryMetadata.sourceMetadata.hideFromConversationList
+    ) {
+      return false;
+    }
+    if (SIDEBAR_IGNORED_TYPES.has(summary.trajectoryType)) return false;
+    return true;
+  }
+
   function isSidebarVisibleSummary(id, summary, state) {
     if (!id || !summary) return false;
-    if (summary.annotations && summary.annotations.archived) return false;
+    if (isSummaryArchived(id, summary, state)) return false;
     if (summary.trajectoryMetadata && summary.trajectoryMetadata.parentConversationId) return false;
     if (summary.trajectoryMetadata && summary.trajectoryMetadata.isBattleModeFork) return false;
     if (
@@ -6383,9 +6424,10 @@
         }
         if (act === 'pin') {
           const nextPinned = !cur.pinned;
+          const patch = cur.archived && nextPinned ? { pinned: true, archived: false } : { pinned: nextPinned };
           const after = cur.onAfterMutate;
           closeRecentRowMenu();
-          mutateRecentConversationAnnotation(cur.id, { pinned: nextPinned }, bindings).then((ok) => {
+          mutateRecentConversationAnnotation(cur.id, patch, bindings).then((ok) => {
             if (ok && after) after();
           });
           return;
@@ -6403,10 +6445,19 @@
           return;
         }
         if (act === 'archive') {
+          const nextArchived = !cur.archived;
           const after = cur.onAfterMutate;
           closeRecentRowMenu();
-          mutateRecentConversationAnnotation(cur.id, { archived: true }, bindings).then((ok) => {
-            if (ok && after) after();
+          mutateRecentConversationAnnotation(cur.id, { archived: nextArchived }, bindings).then((ok) => {
+            if (ok) {
+              showProjectsFloatingNotice(
+                nextArchived
+                  ? L('对话已归档（可点「最近对话」旁归档按钮查看）', 'Conversation archived')
+                  : L('对话已取消归档', 'Conversation unarchived'),
+                1900
+              );
+              if (after) after();
+            }
           });
           return;
         }
@@ -6439,13 +6490,15 @@
         ? `<button type="button" class="ag-rm-item" data-ag-rm-act="rename"${canMutate ? '' : ' disabled'}>${RECENT_RENAME_SVG}<span class="ag-rm-label">${escapeHtml(L('重命名', 'Rename'))}</span></button>`
         : '';
     const copyPart = `<button type="button" class="ag-rm-item" data-ag-rm-act="copy-id"${st.id ? '' : ' disabled'}>${RECENT_COPY_SVG}<span class="ag-rm-label">${escapeHtml(L('复制会话 ID', 'Copy Conversation ID'))}</span></button>`;
+    const archiveIcon = st.archived ? RECENT_UNARCHIVE_SVG : RECENT_ARCHIVE_SVG;
+    const archiveLabel = st.archived ? L('取消归档', 'Unarchive') : L('归档', 'Archive');
     const delLabel = st.confirmDelete ? L('确认删除？', 'Confirm delete?') : L('删除', 'Delete');
     menu.innerHTML =
       projPart +
       `<button type="button" class="ag-rm-item" data-ag-rm-act="pin"${canMutate ? '' : ' disabled'}>${RECENT_PIN_SVG}<span class="ag-rm-label">${escapeHtml(pinLabel)}</span></button>` +
       renamePart +
       copyPart +
-      `<button type="button" class="ag-rm-item" data-ag-rm-act="archive"${canMutate ? '' : ' disabled'}>${RECENT_ARCHIVE_SVG}<span class="ag-rm-label">${escapeHtml(L('归档', 'Archive'))}</span></button>` +
+      `<button type="button" class="ag-rm-item" data-ag-rm-act="archive"${canMutate ? '' : ' disabled'}>${archiveIcon}<span class="ag-rm-label">${escapeHtml(archiveLabel)}</span></button>` +
       `<div class="ag-rm-sep"></div>` +
       `<button type="button" class="ag-rm-item ag-rm-danger" data-ag-rm-act="delete" data-confirm="${st.confirmDelete ? '1' : '0'}"${canMutate ? '' : ' disabled'}>${RECENT_TRASH_SVG}<span class="ag-rm-label">${escapeHtml(delLabel)}</span></button>`;
 
@@ -6478,6 +6531,7 @@
       projectId: item.projectId || '',
       projectName: item.project || '',
       pinned: Boolean(item.pinned),
+      archived: Boolean(item.archived),
       allowRename: opts.allowRename !== false,
       onAfterMutate: typeof opts.onAfterMutate === 'function' ? opts.onAfterMutate : null,
       x,
@@ -6490,6 +6544,7 @@
   function removeRecentSection() {
     closeRecentRowMenu();
     recentRenamingId = '';
+    recentShowArchived = false;
     const el = document.getElementById('ag-claude-recent-section');
     if (el) el.remove();
     recentLastSig = '';
@@ -6504,9 +6559,31 @@
     const { host: sbParent, container: sbGrand } = getSidebarListHost(bindings.sidebar);
     if (!sbParent || !sbGrand) return;
 
-    const summaries = (state && state.trajectorySummaries && state.trajectorySummaries.summaries) || {};
-    const list = [];
+    const rawPrimary = (state && state.trajectorySummaries && state.trajectorySummaries.summaries) || {};
+    const rawExt = (state && state.trajectorySummaries && state.trajectorySummaries.externalSummaries) || {};
+    const summaries = Object.keys(rawExt).length ? Object.assign({}, rawExt, rawPrimary) : rawPrimary;
+    const recentList = [];
+    const archivedList = [];
     for (const [id, summary] of Object.entries(summaries)) {
+      if (!summary) continue;
+      if (isSidebarArchivedSummary(id, summary, state)) {
+        const rawArchTitle = (summary.annotations && summary.annotations.title) || summary.summary;
+        const archTitle = rawArchTitle ? String(rawArchTitle) : L('新对话', 'New conversation');
+        const archUpdatedAt = Math.max(protoSeconds(summary.lastModifiedTime), protoSeconds(summary.createdTime));
+        const archProj = resolveSummaryProjectInfo(summary, bindings.projectLabels, state);
+        archivedList.push({
+          id,
+          title: archTitle,
+          project: archProj.name,
+          projectId: archProj.id,
+          updatedAt: archUpdatedAt,
+          status: null,
+          priority: 1,
+          archived: true,
+          pinned: Boolean(summary.annotations && summary.annotations.pinned)
+        });
+        continue;
+      }
       if (!isSidebarVisibleSummary(id, summary, state)) continue;
       if (isSummaryPinned(id, summary, state)) continue;
       const status = classifySidebarConversation(id, summary, state, activeId, hasFocus);
@@ -6521,17 +6598,21 @@
       const updatedAt = Math.max(protoSeconds(summary.lastModifiedTime), protoSeconds(summary.createdTime));
       const priority = status && status.kind === 'pending' ? 3 : status && status.kind === 'running' ? 2 : 1;
       const projInfo = resolveSummaryProjectInfo(summary, bindings.projectLabels, state);
-      list.push({
+      recentList.push({
         id,
         title,
         project: projInfo.name,
         projectId: projInfo.id,
         updatedAt,
         status,
-        priority
+        priority,
+        archived: false,
+        pinned: false
       });
     }
-    if (!list.length && !isUnified) {
+    const archivedTotal = archivedList.length;
+    const list = recentShowArchived ? archivedList : recentList;
+    if (!list.length && !isUnified && !recentShowArchived && !archivedTotal) {
       removeRecentSection();
       return;
     }
@@ -6559,6 +6640,45 @@
       sec.setAttribute('data-ag-i18n-ignore', '1');
       sec.setAttribute('aria-label', L('最近对话', 'Recents'));
       sec.addEventListener('click', (ev) => {
+        const archToggle = ev.target && ev.target.closest && ev.target.closest('[data-ag-recent-archived-toggle]');
+        if (archToggle) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeRecentRowMenu();
+          recentRenamingId = '';
+          recentShowArchived = !recentShowArchived;
+          recentPageLimit = 50;
+          if (recentShowArchived) {
+            if (sec.getAttribute('data-mode') === 'unified' && unifiedRecentCollapsed) {
+              unifiedRecentCollapsed = false;
+              try {
+                localStorage.setItem('ag_claude_ux_unified_recents_collapsed', '0');
+              } catch {}
+              persistUiPrefsToDaemon();
+            } else if (sec.getAttribute('data-mode') !== 'unified' && recentCollapsed) {
+              recentCollapsed = false;
+              try {
+                localStorage.setItem('ag_claude_ux_recent_collapsed', '0');
+              } catch {}
+              persistUiPrefsToDaemon();
+            }
+          }
+          recentLastSig = '';
+          syncSidebarEnhancements();
+          return;
+        }
+        const backBtn = ev.target && ev.target.closest && ev.target.closest('[data-ag-recent-back]');
+        if (backBtn) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeRecentRowMenu();
+          recentRenamingId = '';
+          recentShowArchived = false;
+          recentPageLimit = 50;
+          recentLastSig = '';
+          syncSidebarEnhancements();
+          return;
+        }
         const newBtn = ev.target && ev.target.closest && ev.target.closest('[data-ag-recent-new]');
         if (newBtn) {
           ev.preventDefault();
@@ -6594,6 +6714,17 @@
           }
           recentLastSig = '';
           syncSidebarEnhancements();
+          return;
+        }
+        const unarchBtn = ev.target && ev.target.closest && ev.target.closest('[data-ag-recent-unarchive]');
+        if (unarchBtn) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeRecentRowMenu();
+          const cid = unarchBtn.getAttribute('data-ag-recent-unarchive');
+          mutateRecentConversationAnnotation(cid, { archived: false }, findSidebarBindings() || bindings).then((ok) => {
+            if (ok) showProjectsFloatingNotice(L('对话已取消归档', 'Conversation unarchived'), 1800);
+          });
           return;
         }
         const pinBtn = ev.target && ev.target.closest && ev.target.closest('[data-ag-recent-pin]');
@@ -6634,7 +6765,7 @@
         if (
           ev.target &&
           ev.target.closest &&
-          ev.target.closest('[data-ag-recent-pin], [data-ag-recent-menu], [data-ag-recent-rename-input]')
+          ev.target.closest('[data-ag-recent-pin], [data-ag-recent-unarchive], [data-ag-recent-menu], [data-ag-recent-rename-input]')
         ) {
           ev.preventDefault();
           return;
@@ -6715,22 +6846,43 @@
       sec.setAttribute('data-mode', mode);
       recentLastSig = '';
     }
+    const archAttr = recentShowArchived ? 'true' : 'false';
+    if (sec.getAttribute('data-archived') !== archAttr) {
+      sec.setAttribute('data-archived', archAttr);
+      recentLastSig = '';
+    }
 
     if (recentRenamingId && sec.querySelector('[data-ag-recent-rename-input]')) {
       return;
     }
 
     const isCollapsed = isUnified ? unifiedRecentCollapsed : recentCollapsed;
-    const sig = `${mode}|${FEAT.i18n ? 1 : 0}|${isCollapsed ? 1 : 0}|${isUnified ? recentPageLimit : recentExpanded ? 1 : 0}|${recentRenamingId}|${activeId}|${nowBucket}|${total}|${items
-      .map((it) => `${it.id}:${it.title}:${it.project}:${it.status ? `${it.status.kind}-${it.status.subkind}` : 'idle'}:${Math.floor(it.updatedAt / 60)}`)
+    const sig = `${mode}|${recentShowArchived ? 1 : 0}|${archivedTotal}|${FEAT.i18n ? 1 : 0}|${isCollapsed ? 1 : 0}|${isUnified ? recentPageLimit : recentExpanded ? 1 : 0}|${recentRenamingId}|${activeId}|${nowBucket}|${total}|${items
+      .map((it) => `${it.id}:${it.archived ? 1 : 0}:${it.title}:${it.project}:${it.status ? `${it.status.kind}-${it.status.subkind}` : 'idle'}:${Math.floor(it.updatedAt / 60)}`)
       .join(';')}`;
     if (sig === recentLastSig) return;
     recentLastSig = sig;
-    sec.setAttribute('aria-label', L('最近对话', 'Recents'));
+    const ariaName = recentShowArchived ? L('已归档对话', 'Archived') : L('最近对话', 'Recents');
+    sec.setAttribute('aria-label', ariaName);
 
+    const sectionLabel = recentShowArchived
+      ? archivedTotal > 0
+        ? FEAT.i18n
+          ? `已归档对话（${archivedTotal}）`
+          : `Archived (${archivedTotal})`
+        : L('已归档对话', 'Archived')
+      : L('最近对话', 'Recents');
+    const archBtnTip = recentShowArchived
+      ? L('返回最近对话', 'Back to Recents')
+      : archivedTotal > 0
+        ? FEAT.i18n
+          ? `查看已归档对话（${archivedTotal}）`
+          : `Archived conversations (${archivedTotal})`
+        : L('查看已归档对话', 'Archived conversations');
+    const archToggleHtml = `<button type="button" class="ag-recent-new-btn ag-recent-archive-toggle" data-ag-recent-archived-toggle data-active="${recentShowArchived ? 'true' : 'false'}" aria-pressed="${recentShowArchived ? 'true' : 'false'}" title="${escapeHtml(archBtnTip)}" aria-label="${escapeHtml(archBtnTip)}">${RECENT_ARCHIVE_SVG}</button>`;
     const headerHtml = isUnified
-      ? `<div class="ag-recent-hdr-bar"><button type="button" class="ag-recent-hdr" data-ag-recent-toggle aria-expanded="${!isCollapsed}"><span>${L('最近对话', 'Recents')}</span><span class="ag-recent-chevron">▾</span></button><button type="button" class="ag-recent-new-btn" data-ag-recent-new title="${escapeHtml(L('新建对话', 'New conversation'))}" aria-label="${escapeHtml(L('新建对话', 'New conversation'))}">${RECENT_PLUS_SVG}</button></div>`
-      : `<button type="button" class="ag-recent-hdr" data-ag-recent-toggle aria-expanded="${!isCollapsed}"><span>${L('最近对话', 'Recents')}</span><span class="ag-recent-chevron">▾</span></button>`;
+      ? `<div class="ag-recent-hdr-bar"><button type="button" class="ag-recent-hdr" data-ag-recent-toggle aria-expanded="${!isCollapsed}"><span>${escapeHtml(sectionLabel)}</span><span class="ag-recent-chevron">▾</span></button><div class="ag-recent-hdr-actions">${archToggleHtml}<button type="button" class="ag-recent-new-btn" data-ag-recent-new title="${escapeHtml(L('新建对话', 'New conversation'))}" aria-label="${escapeHtml(L('新建对话', 'New conversation'))}">${RECENT_PLUS_SVG}</button></div></div>`
+      : `<div class="ag-recent-hdr-bar"><button type="button" class="ag-recent-hdr" data-ag-recent-toggle aria-expanded="${!isCollapsed}"><span>${escapeHtml(sectionLabel)}</span><span class="ag-recent-chevron">▾</span></button><div class="ag-recent-hdr-actions">${archToggleHtml}</div></div>`;
 
     const moreHtml = isUnified
       ? total > items.length
@@ -6759,17 +6911,22 @@
                 sideHtml = `<span class="ag-claude-unread-dot"></span>${age ? `<span>${escapeHtml(age)}</span>` : ''}`;
               }
               const tip = it.project ? `${it.title}\n${L('所属项目：', 'Project: ')}${it.project}` : it.title;
+              const primaryActBtn = it.archived
+                ? `<button type="button" class="ag-recent-act-btn" data-ag-recent-unarchive="${escapeHtml(it.id)}" title="${escapeHtml(L('取消归档', 'Unarchive'))}" aria-label="${escapeHtml(L('取消归档', 'Unarchive'))}">${RECENT_UNARCHIVE_SVG}</button>`
+                : `<button type="button" class="ag-recent-act-btn" data-ag-recent-pin="${escapeHtml(it.id)}" title="${escapeHtml(L('置顶对话', 'Pin'))}" aria-label="${escapeHtml(L('置顶对话', 'Pin'))}">${RECENT_PIN_SVG}</button>`;
               const actionsHtml =
-                isUnified && !isRenaming
-                  ? `<div class="ag-recent-actions"><button type="button" class="ag-recent-act-btn" data-ag-recent-pin="${escapeHtml(it.id)}" title="${escapeHtml(L('置顶对话', 'Pin'))}" aria-label="${escapeHtml(L('置顶对话', 'Pin'))}">${RECENT_PIN_SVG}</button><button type="button" class="ag-recent-act-btn" data-ag-recent-menu="${escapeHtml(it.id)}" title="${escapeHtml(L('更多选项', 'More options'))}" aria-label="${escapeHtml(L('更多选项', 'More options'))}">${RECENT_MORE_SVG}</button></div>`
+                (isUnified || recentShowArchived) && !isRenaming
+                  ? `<div class="ag-recent-actions">${primaryActBtn}<button type="button" class="ag-recent-act-btn" data-ag-recent-menu="${escapeHtml(it.id)}" title="${escapeHtml(L('更多选项', 'More options'))}" aria-label="${escapeHtml(L('更多选项', 'More options'))}">${RECENT_MORE_SVG}</button></div>`
                   : '';
               const mainInner = isRenaming
                 ? `<input type="text" class="ag-recent-rename-input" data-ag-recent-rename-input="${escapeHtml(it.id)}" data-orig-title="${escapeHtml(it.title)}" value="${escapeHtml(it.title)}" />`
                 : `<div class="ag-recent-title">${escapeHtml(it.title)}</div>`;
-              return `<div class="ag-recent-row" role="button" tabindex="0"${isRenaming ? '' : ' draggable="true"'} data-ag-recent-id="${escapeHtml(it.id)}" data-ag-recent-title="${escapeHtml(it.title)}" data-active="${isAct ? 'true' : 'false'}"${it.project ? ` data-has-project="true"` : ''}${isRenaming ? ' data-renaming="true"' : ''} title="${escapeHtml(tip)}"><div class="ag-recent-main">${mainInner}</div>${isRenaming ? '' : `<div class="ag-recent-side">${sideHtml}</div>${actionsHtml}`}</div>`;
+              return `<div class="ag-recent-row" role="button" tabindex="0"${isRenaming ? '' : ' draggable="true"'} data-ag-recent-id="${escapeHtml(it.id)}" data-ag-recent-title="${escapeHtml(it.title)}" data-active="${isAct ? 'true' : 'false'}"${it.archived ? ' data-archived="true"' : ''}${it.project ? ` data-has-project="true"` : ''}${isRenaming ? ' data-renaming="true"' : ''} title="${escapeHtml(tip)}"><div class="ag-recent-main">${mainInner}</div>${isRenaming ? '' : `<div class="ag-recent-side">${sideHtml}</div>${actionsHtml}`}</div>`;
             })
             .join('')}</div>` + moreHtml
-        : `<div class="ag-recent-empty">${escapeHtml(L('暂无最近对话', 'No recent conversations'))}</div>`;
+        : recentShowArchived
+          ? `<div class="ag-recent-empty"><span>${escapeHtml(L('暂无已归档对话', 'No archived conversations'))}</span><button type="button" class="ag-recent-empty-back" data-ag-recent-back>${escapeHtml(L('返回最近对话', 'Back to Recents'))}</button></div>`
+          : `<div class="ag-recent-empty">${escapeHtml(L('暂无最近对话', 'No recent conversations'))}</div>`;
 
     sec.innerHTML = `${headerHtml}${rowsHtml}`;
   }
@@ -12769,6 +12926,18 @@
     const list = scrollBox && scrollBox.firstElementChild;
     if (!scrollBox || !sbParent || !list) return;
 
+    /* If native Antigravity is explicitly in `Only Archived` mode (`Projects (Archived)` / `Conversations (Archived)`),
+       do not clip or hide the native list so its archived entries and `Display Options` toggle remain accessible. */
+    const NATIVE_ARCHIVED_HDR_RE = /\(archived\)|（已归档）|\(已归档\)/i;
+    for (const sh of list.querySelectorAll("[data-testid=\"section-header\"]")) {
+      const dt = String(sh.getAttribute("data-title") || "").trim();
+      const tx = String(sh.textContent || "").trim();
+      if (NATIVE_ARCHIVED_HDR_RE.test(dt) || NATIVE_ARCHIVED_HDR_RE.test(tx)) {
+        clearSidebarHideNativeProjects();
+        return;
+      }
+    }
+
     /* Guard against hiding native sidebar lists when Unified Recents failed to mount on a live React host */
     const hasReactHost = Boolean(
       document.getElementById('root') ||
@@ -15354,6 +15523,9 @@
     }
     taggedBrowserHoleBodies.clear();
     document.querySelectorAll('[data-ag-has-tools]').forEach((el) => el.removeAttribute('data-ag-has-tools'));
+    document
+      .querySelectorAll('[data-ag-archived-restore-btn]')
+      .forEach((el) => el.removeAttribute('data-ag-archived-restore-btn'));
     document.removeEventListener('click', onDocClick, true);
     document.removeEventListener('pointerdown', onOutsidePopoverPointerDown, true);
     document.removeEventListener('keydown', onPopoverKeyDown, true);

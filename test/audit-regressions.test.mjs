@@ -942,6 +942,23 @@ test('[Audit #16] CLI statusline measures CJK East Asian display column width ac
   assert.ok(stringDisplayWidth(ultraLong) <= 26, `truncated CJK model width <= 26, got ${stringDisplayWidth(ultraLong)}`);
 });
 
+test('[Archived Sidebar Support] custom.js, custom.css, and i18n.json wire archived view toggle, unarchive actions, Restore button icon, and native (Archived) guard', () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const customCssSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
+  const i18n = JSON.parse(fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8'));
+
+  assert.match(customJsSrc, /function isSidebarArchivedSummary\(id, summary, state\)/, 'defines top-level archived summary filter');
+  assert.match(customJsSrc, /data-ag-recent-archived-toggle/, 'renders archived toggle button in Recents header');
+  assert.match(customJsSrc, /data-ag-recent-unarchive/, 'renders quick unarchive hover button on archived rows');
+  assert.match(customJsSrc, /data-ag-recent-back/, 'renders Back to Recents button in empty archived state');
+  assert.match(customJsSrc, /NATIVE_ARCHIVED_HDR_RE/, 'guards native (Archived) sidebar mode against clipping');
+  assert.match(customJsSrc, /function syncArchivedChatBannerRestoreBtn\(\)/, 'tags archived banner Restore button for leading icon');
+  assert.match(customCssSrc, /\.ag-recent-archive-toggle\[data-active="true"\]/, 'styles active state for archived toggle');
+  assert.match(customCssSrc, /button\[data-ag-archived-restore-btn="1"\]::before/, 'styles leading unarchive icon on Restore button');
+  assert.equal(i18n['Projects (Archived)'], '项目（已归档）');
+  assert.equal(i18n['Conversations (Archived)'], '对话（已归档）');
+});
+
 test('[v2.33 New Project] clicking New project bypasses sidebar multi-item popover, keeps Projects view open on Escape, enters created project, and falls back to Redux when sidebar button is virtualized out', { skip: skipDom }, async () => {
   const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
   const dom = new JSDOM(
