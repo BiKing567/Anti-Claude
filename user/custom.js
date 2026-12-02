@@ -916,14 +916,117 @@
 
   function clearTurnProcFold(turnEl) {
     if (!turnEl) return;
+    delete turnEl._agFinalAnswerEl;
     turnEl.querySelectorAll('[data-ag-proc-hidden]').forEach((el) => el.removeAttribute('data-ag-proc-hidden'));
     turnEl.querySelectorAll('.ag-turn-proc-bar').forEach((el) => el.remove());
   }
 
   function clearAllTurnProcFolds() {
+    document.querySelectorAll('[data-testid="agent-response"]').forEach((el) => {
+      delete el._agFinalAnswerEl;
+    });
     document.querySelectorAll('[data-ag-proc-hidden]').forEach((el) => el.removeAttribute('data-ag-proc-hidden'));
     document.querySelectorAll('.ag-turn-proc-bar').forEach((el) => el.remove());
   }
+
+  let pendingTurnCopyOverride = null;
+  let restoreTurnCopyClipboardHook = null;
+
+  function ensureTurnCopyClipboardHook() {
+    if (restoreTurnCopyClipboardHook) return true;
+    const cb = typeof navigator !== 'undefined' ? navigator.clipboard : null;
+    if (!cb || typeof cb.writeText !== 'function') return false;
+    const origWriteText = cb.writeText;
+    const hadOwn = Object.prototype.hasOwnProperty.call(cb, 'writeText');
+    const origDesc = hadOwn ? Object.getOwnPropertyDescriptor(cb, 'writeText') : null;
+    const wrapped = function (text) {
+      const ov = pendingTurnCopyOverride;
+      if (ov && Date.now() <= ov.expiresAt) {
+        pendingTurnCopyOverride = null;
+        return origWriteText.call(this, ov.text);
+      }
+      if (ov) pendingTurnCopyOverride = null;
+      return origWriteText.call(this, text);
+    };
+    try {
+      Object.defineProperty(cb, 'writeText', {
+        value: wrapped,
+        writable: true,
+        configurable: true
+      });
+    } catch {
+      try {
+        cb.writeText = wrapped;
+      } catch {
+        return false;
+      }
+    }
+    restoreTurnCopyClipboardHook = () => {
+      try {
+        if (hadOwn && origDesc) {
+          Object.defineProperty(cb, 'writeText', origDesc);
+        } else {
+          delete cb.writeText;
+          if (cb.writeText !== origWriteText) {
+            cb.writeText = origWriteText;
+          }
+        }
+      } catch {}
+    };
+    return true;
+  }
+
+  function extractTurnFinalAnswerMarkdown(finalEl) {
+    if (!finalEl) return '';
+    const candidates = [finalEl, ...finalEl.querySelectorAll('[data-markdown-root], .prose')];
+    for (const node of candidates) {
+      if (!node) continue;
+      let fk = null;
+      try {
+        fk = Object.keys(node).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+      } catch {}
+      let f = fk ? node[fk] : null;
+      for (let hops = 0; f && hops < 10; hops++, f = f.return) {
+        const md = f.memoizedProps && f.memoizedProps.markdown;
+        if (typeof md === 'string' && md.trim()) return md.trim();
+      }
+    }
+    return (finalEl.textContent || '').trim();
+  }
+
+  function findTurnForToolbarCopyButton(btn) {
+    if (!btn || typeof btn.closest !== 'function') return null;
+    const toolbar = btn.closest('[data-testid="cascade-system-message-toolbar"]');
+    if (!toolbar) return null;
+    const tipId = String(btn.getAttribute('data-tooltip-id') || '').toLowerCase();
+    const aria = String(btn.getAttribute('aria-label') || btn.getAttribute('title') || '').trim();
+    const isCopy = tipId.startsWith('copy-') || /^(copy|复制)$/i.test(aria);
+    if (!isCopy) return null;
+    let cur = toolbar.parentElement;
+    for (let depth = 0; cur && depth < 6; depth++, cur = cur.parentElement) {
+      const turns = cur.querySelectorAll('[data-testid="agent-response"]');
+      if (turns.length > 0) return turns[turns.length - 1];
+    }
+    return null;
+  }
+
+  function onTurnCopyClickCapture(e) {
+    if (disposed || !FEAT.turnEndFold || FEAT.stepUnfold) return;
+    const target = e.target && e.target.nodeType === 1 ? e.target : e.target && e.target.parentElement;
+    const btn = target && typeof target.closest === 'function' ? target.closest('button') : null;
+    if (!btn) return;
+    const turnEl = findTurnForToolbarCopyButton(btn);
+    if (!turnEl || !turnEl._agFinalAnswerEl) return;
+    const bar = turnEl.querySelector('.ag-turn-proc-bar');
+    if (!bar || bar.getAttribute('aria-expanded') !== 'false') return;
+    const md = extractTurnFinalAnswerMarkdown(turnEl._agFinalAnswerEl);
+    if (!md) return;
+    if (ensureTurnCopyClipboardHook()) {
+      pendingTurnCopyOverride = { text: md, expiresAt: Date.now() + 500 };
+    }
+  }
+
+  document.addEventListener('click', onTurnCopyClickCapture, true);
 
   function onTurnProcBarClick(e) {
     e.preventDefault();
@@ -1002,6 +1105,7 @@
     const finalHead = (blocks[lastAnswerIdx].textContent || '').trim().slice(0, 64);
     const key = `${labelBase}|${finalHead}`;
     const expanded = turnProcExpandedKeys.has(key);
+    turnEl._agFinalAnswerEl = blocks[lastAnswerIdx];
 
     for (let j = 0; j < blocks.length; j++) {
       if (j < lastAnswerIdx) {
@@ -6728,9 +6832,8 @@
     const { host: sbParent, container: sbGrand } = getSidebarListHost(bindings.sidebar);
     if (!sbParent || !sbGrand) return;
 
-    const rawPrimary = (state && state.trajectorySummaries && state.trajectorySummaries.summaries) || {};
-    const rawExt = (state && state.trajectorySummaries && state.trajectorySummaries.externalSummaries) || {};
-    const summaries = Object.keys(rawExt).length ? Object.assign({}, rawExt, rawPrimary) : rawPrimary;
+    /* Only iterate primary desktop `summaries`; `externalSummaries` holds headless CLI (`agy`) runs excluded from the sidebar */
+    const summaries = (state && state.trajectorySummaries && state.trajectorySummaries.summaries) || {};
     const recentList = [];
     const archivedList = [];
     for (const [id, summary] of Object.entries(summaries)) {
@@ -7804,8 +7907,8 @@
           'turnEndFold',
           '回合结束收起全部过程（Codex 模式）',
           'Collapse Process on Turn End (Codex Mode)',
-          '执行中保留实时汇报与步骤流；回合结束后自动将最终回答前的思考、旁白与工具栏收起为单行开关（开启后自动关闭「自动展开回合步骤折叠」）',
-          'Keeps live narration and steps visible while working; collapses preceding thinking, narration, and tool wrappers into a single toggle once the final answer arrives (automatically disables Auto-Expand Turn Steps)'
+          '执行中保留实时汇报与步骤流；回合结束后自动将最终回答前的思考、旁白与工具栏收起为单行开关，折叠态点复制仅复制最终结论（开启后自动关闭「自动展开回合步骤折叠」）',
+          'Keeps live narration and steps visible while working; collapses preceding thinking, narration, and tool wrappers into a single toggle once the final answer arrives, and copies only the final answer while folded (automatically disables Auto-Expand Turn Steps)'
         ],
         [
           'claudeUxRunningTimer',
@@ -13008,8 +13111,14 @@
   function parseVirtualTranslateY(el) {
     if (!el) return 0;
     const tf = String((el.style && el.style.transform) || '');
-    const m = tf.match(/translateY\(([-\d.]+)px\)/i);
-    if (m) return Number(m[1]) || 0;
+    const m =
+      tf.match(/translateY\(([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px\)/i) ||
+      tf.match(/translate3d\([^,]+,\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px\s*,/i);
+    if (m) {
+      const v = Number(m[1]);
+      if (!Number.isFinite(v) || Math.abs(v) < 0.01) return 0;
+      return v;
+    }
     return 0;
   }
 
@@ -13020,7 +13129,7 @@
       if (limitIdx !== undefined && idx >= limitIdx) break;
       count += 1;
       const rectH =
-        (el.getBoundingClientRect && Math.round(el.getBoundingClientRect().height)) ||
+        (el.getBoundingClientRect && Math.ceil(el.getBoundingClientRect().height)) ||
         el.offsetHeight ||
         0;
       if (rectH > 0) {
@@ -13196,7 +13305,7 @@
     if (cutItem) {
       let pinnedH = 0;
       if (cutItem.idx > 0) {
-        const rawY = Math.max(0, Math.round(parseVirtualTranslateY(cutItem.el)));
+        const rawY = Math.max(0, Math.ceil(parseVirtualTranslateY(cutItem.el)));
         if (rawY > 0) {
           pinnedH = rawY;
         } else {
@@ -13280,7 +13389,7 @@
           ? estimateKeptSliceHeight(indexed) + 12
           : Math.max(
               24,
-              Math.round(lastY + ((last.el.getBoundingClientRect && last.el.getBoundingClientRect().height) || 33) + 12)
+              Math.ceil(lastY + ((last.el.getBoundingClientRect && last.el.getBoundingClientRect().height) || 33) + 12)
             );
       const nextPx = `${estH}px`;
       if (sbParent.style.getPropertyValue('--ag-sb-pinned-height') !== nextPx) sbParent.style.setProperty('--ag-sb-pinned-height', nextPx);
@@ -13301,7 +13410,7 @@
         const rowEl = el.querySelector('[data-testid="conversation-row-sidebar"][data-pinned="true"]');
         if (rowEl) {
           if (idx > maxPinnedIdx) maxPinnedIdx = idx;
-          const b = Math.round(parseVirtualTranslateY(el) + ((el.getBoundingClientRect && el.getBoundingClientRect().height) || 33));
+          const b = Math.ceil(parseVirtualTranslateY(el) + ((el.getBoundingClientRect && el.getBoundingClientRect().height) || 33));
           if (b > maxPinnedBottom) maxPinnedBottom = b;
         }
       }
@@ -15696,6 +15805,12 @@
       teardownCodeBlocks();
     } catch {}
     clearAllTurnProcFolds();
+    pendingTurnCopyOverride = null;
+    if (restoreTurnCopyClipboardHook) {
+      restoreTurnCopyClipboardHook();
+      restoreTurnCopyClipboardHook = null;
+    }
+    document.removeEventListener('click', onTurnCopyClickCapture, true);
     for (const id of pendingRafs) {
       if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
     }

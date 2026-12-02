@@ -942,7 +942,7 @@ test('[Audit #16] CLI statusline measures CJK East Asian display column width ac
   assert.ok(stringDisplayWidth(ultraLong) <= 26, `truncated CJK model width <= 26, got ${stringDisplayWidth(ultraLong)}`);
 });
 
-test('[Archived Sidebar Support] custom.js, custom.css, and i18n.json wire archived view toggle, unarchive actions, Restore button icon, and native (Archived) guard', () => {
+test('[Archived Sidebar Support] custom.js, custom.css, and i18n.json wire archived view toggle, unarchive actions, Restore button icon, native (Archived) guard, and exclude externalSummaries CLI runs', async () => {
   const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
   const customCssSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
   const i18n = JSON.parse(fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8'));
@@ -957,6 +957,79 @@ test('[Archived Sidebar Support] custom.js, custom.css, and i18n.json wire archi
   assert.match(customCssSrc, /button\[data-ag-archived-restore-btn="1"\]::before/, 'styles leading unarchive icon on Restore button');
   assert.equal(i18n['Projects (Archived)'], '项目（已归档）');
   assert.equal(i18n['Conversations (Archived)'], '对话（已归档）');
+
+  if (!JSDOM) return;
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <div class="bg-sidebar">
+        <div class="sb-grand">
+          <div class="sb-parent">
+            <div data-testid="conversation-list-sidebar">
+              <div class="w-full relative" style="height: 120px;">
+                <div data-index="0" style="position:absolute;transform:translateY(0px);"><div data-testid="section-header" data-title="Projects"><span>Projects</span><button data-testid="sidebar-add-project-button">+</button></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sb = doc.querySelector('[data-testid="conversation-list-sidebar"]');
+  sb.firstElementChild.__reactFiber$archTest = {
+    memoizedProps: {
+      sidebarStore: {
+        getState: () => ({
+          sidebarProjects: { projects: [] },
+          trajectorySummaries: {
+            indexes: { sidebar: { 'desk-1': true }, archived: { 'desk-arch-1': true } },
+            summaries: {
+              'desk-1': { annotations: { title: 'Desktop Chat' }, lastModifiedTime: { seconds: nowSec - 60 } },
+              'desk-arch-1': { annotations: { title: 'Archived Desktop Chat', archived: true }, lastModifiedTime: { seconds: nowSec - 120 } }
+            },
+            externalSummaries: {
+              'cli-headless-1': {
+                summary: 'Headless CLI OCR Worker Prompt',
+                trajectoryType: 4,
+                trajectoryMetadata: { projectId: 'default-cli-project' },
+                lastModifiedTime: { seconds: nowSec - 10 }
+              },
+              'cli-headless-arch': {
+                annotations: { archived: true },
+                summary: 'Archived Headless CLI Prompt',
+                trajectoryType: 4,
+                trajectoryMetadata: { projectId: 'default-cli-project' },
+                lastModifiedTime: { seconds: nowSec - 20 }
+              }
+            }
+          }
+        }),
+        subscribe: () => () => {}
+      },
+      sidebarRouter: { state: { location: { pathname: '/' } }, navigate: () => {} }
+    }
+  };
+  window.eval(
+    `(function(ctx){ ${customJsSrc} })({ config: { modules: { i18n: false, claudeUxHideSidebarProjects: true, claudeUxRecentSection: true } }, onCleanup: () => {} });`
+  );
+  try {
+    await new Promise((r) => setTimeout(r, 40));
+    const sec = doc.getElementById('ag-claude-recent-section');
+    assert.ok(sec, 'recent section mounted');
+    const recentIds = [...sec.querySelectorAll('.ag-recent-row')].map((r) => r.getAttribute('data-ag-recent-id'));
+    assert.deepEqual(recentIds, ['desk-1'], 'externalSummaries headless CLI runs must never leak into Recents');
+
+    sec.querySelector('[data-ag-recent-archived-toggle]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    const archIds = [...sec.querySelectorAll('.ag-recent-row')].map((r) => r.getAttribute('data-ag-recent-id'));
+    assert.deepEqual(archIds, ['desk-arch-1'], 'Archived view shows archived Desktop chats and excludes externalSummaries CLI runs');
+    window.__agClaudeUxDispose();
+  } finally {
+    window.close();
+  }
 });
 
 test('[v2.33 New Project] clicking New project bypasses sidebar multi-item popover, keeps Projects view open on Escape, enters created project, and falls back to Redux when sidebar button is virtualized out', { skip: skipDom }, async () => {
@@ -5536,6 +5609,116 @@ test('[Pinned Sidebar Deadlock Recovery] exits data-ag-sb-unified="empty" when T
     for (const fn of listeners) fn();
     await new Promise((r) => setTimeout(r, 35));
     assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'empty', 'collapses back to empty after last chat is unpinned');
+  } finally {
+    window.__agClaudeUxDispose();
+    window.close();
+  }
+});
+
+test('[HiDPI Sidebar & TurnEndFold Polish] fractional translateY ceils without clipping, scientific near-zero recovers, and HiDPI CSS rules are intact', async () => {
+  const customCss = fs.readFileSync(path.join(REPO, 'user/custom.css'), 'utf8');
+  assert.match(
+    customCss,
+    /\[data-ag-sb-unified="pinned"\]\s+\[data-testid="bottom-sticky-shelves"\]\s*\{[^}]*display:\s*none\s*!important;/,
+    'hides bottom-sticky-shelves inside unified pinned host'
+  );
+  assert.match(
+    customCss,
+    /button\[data-ag-archived-restore-btn="1"\]::before\s*\{[^}]*width:\s*14px\s*!important;[^}]*height:\s*14px\s*!important;[^}]*mask-size:\s*contain\s*!important;/s,
+    'uses crisp even 14px + contain mask-size for archived restore icon'
+  );
+  assert.match(
+    customCss,
+    /\.ag-turn-proc-bar\s*\{[^}]*min-width:\s*0;/s,
+    'sets min-width: 0 on .ag-turn-proc-bar for narrow split panes'
+  );
+  assert.match(
+    customCss,
+    /\.ag-turn-proc-bar\s+span\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    'truncates .ag-turn-proc-bar span with single-line ellipsis on narrow HiDPI panes'
+  );
+
+  const { JSDOM } = await import('jsdom');
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user/custom.js'), 'utf8');
+  const coreDict = JSON.parse(fs.readFileSync(path.join(REPO, 'core/i18n.json'), 'utf8'));
+
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><body>
+      <div id="root">
+        <div class="bg-sidebar">
+          <div class="sb-grand">
+            <div id="sb-parent" class="sb-parent">
+              <div data-testid="conversation-list-sidebar">
+                <div class="w-full relative" style="height: 260px;">
+                  <div data-index="0" style="position: absolute; transform: translateY(0px);">
+                    <div data-testid="section-header" data-title="Pinned"><div data-testid="pinned-section-header"><span>Pinned</span></div></div>
+                  </div>
+                  <div data-index="1" style="position: absolute; transform: translateY(24.3333px);">
+                    <div data-testid="conversation-row-sidebar" data-pinned="true"><a href="/c/p-1"><span>Pinned 1</span></a></div>
+                  </div>
+                  <div data-index="2" style="position: absolute; transform: translateY(104.3333px);">
+                    <div data-testid="section-header" data-title="Projects"><span>Projects</span><button data-testid="sidebar-add-project-button">+</button></div>
+                  </div>
+                </div>
+              </div>
+              <div data-testid="bottom-sticky-shelves"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+
+  const { window } = dom;
+  const { document } = window;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const storeState = {
+    sidebarProjects: { projects: [{ id: 'proj-1', name: 'Demo Project', folderUris: [] }] },
+    trajectorySummaries: {
+      summaries: {
+        'p-1': { annotations: { title: 'Pinned 1', pinned: true }, lastModifiedTime: { seconds: nowSec - 20 }, trajectoryMetadata: { projectId: 'outside-of-project' }, status: 1 },
+        'r-1': { annotations: { title: 'Recent 1' }, lastModifiedTime: { seconds: nowSec - 10 }, trajectoryMetadata: { projectId: 'proj-1' }, status: 1 }
+      },
+      indexes: { pinned: { 'p-1': true }, sidebar: { 'r-1': true } }
+    }
+  };
+  const sbParent = document.getElementById('sb-parent');
+  const sbScroll = document.querySelector('[data-testid="conversation-list-sidebar"]');
+  const sbList = sbScroll.firstElementChild;
+  sbList.__reactFiber$test = {
+    memoizedProps: {
+      sidebarStore: {
+        getState: () => storeState,
+        subscribe: () => () => {}
+      },
+      sidebarRouter: { state: { location: { pathname: '/' } }, navigate: () => {} }
+    }
+  };
+
+  window.ctx = {
+    dict: coreDict,
+    modules: { i18n: true, claudeUxHideSidebarProjects: true },
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+
+  try {
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'pinned');
+    assert.equal(
+      sbParent.style.getPropertyValue('--ag-sb-pinned-height'),
+      '105px',
+      'ceils fractional HiDPI translateY(104.3333px) to 105px instead of clipping to 104px'
+    );
+
+    /* Scientific-notation near-zero transform triggers deterministic deadlock recovery */
+    const cutEl = sbList.querySelector('[data-index="2"]');
+    cutEl.setAttribute('style', 'position: absolute; transform: translateY(1.42e-14px);');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sbParent.getAttribute('data-ag-sb-unified'), 'pinned');
+    const recoveredH = parseInt(sbParent.style.getPropertyValue('--ag-sb-pinned-height'), 10);
+    assert.ok(recoveredH >= 57, `expected deterministic fallback height >= 57px, got ${recoveredH}px`);
   } finally {
     window.__agClaudeUxDispose();
     window.close();

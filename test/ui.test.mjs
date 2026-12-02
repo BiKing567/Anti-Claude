@@ -1942,3 +1942,80 @@ test('turnEndFold: Settings UI toggles claudeUxTurnEndFold and claudeUxStepUnfol
   h.cleanups.forEach((fn) => fn());
   h.close();
 });
+
+test('turnEndFold: toolbar copy button copies only final answer while folded and full content when expanded', { skip }, () => {
+  const html = `
+    <div class="chat-pane">
+      <div class="flex flex-col">
+        <div data-testid="user-message">Question</div>
+        <div data-testid="agent-response">
+          <h6 class="sr-only">Agent responded</h6>
+          <div class="flex flex-col">
+            <div class="px-2 py-1"><div class="prose">Intermediate narration</div></div>
+            <div class="px-2 py-1"><button data-testid="worked-for-collapsible" aria-expanded="false">Worked for 12s</button></div>
+            <div class="px-2 py-1"><div class="prose" data-markdown-root="1">Final DOM Answer</div></div>
+          </div>
+        </div>
+        <fieldset>
+          <div data-testid="cascade-system-message-toolbar">
+            <button type="button" data-tooltip-id="copy-turn-1" aria-label="Copy">Copy</button>
+          </div>
+        </fieldset>
+      </div>
+    </div>
+  `;
+  const h = mount(html, { modules: { claudeUxStepUnfold: false, claudeUxTurnEndFold: true } });
+
+  const copied = [];
+  const origWriteText = async (text) => {
+    copied.push(text);
+  };
+  Object.defineProperty(h.window.navigator, 'clipboard', {
+    value: { writeText: origWriteText },
+    configurable: true,
+    writable: true
+  });
+
+  const copyBtn = h.doc.querySelector('[data-tooltip-id="copy-turn-1"]');
+  copyBtn.addEventListener('click', () => {
+    h.window.navigator.clipboard.writeText('Intermediate narration\n\nFinal DOM Answer');
+  });
+
+  const bar = h.doc.querySelector('.ag-turn-proc-bar');
+  assert.ok(bar, 'turn fold bar rendered');
+  assert.equal(bar.getAttribute('aria-expanded'), 'false', 'starts folded');
+
+  /* 1. Folded without Fiber markdown -> falls back to final answer DOM text */
+  copyBtn.click();
+  assert.equal(copied[copied.length - 1], 'Final DOM Answer', 'folded copy strips hidden process narration');
+
+  /* 2. Folded with React Fiber markdown prop -> copies exact raw Markdown */
+  const mdRoot = h.doc.querySelector('[data-markdown-root="1"]');
+  mdRoot.__reactFiber$test = {
+    memoizedProps: { markdown: '**Final** `Markdown` Answer' },
+    return: null
+  };
+  copyBtn.click();
+  assert.equal(copied[copied.length - 1], '**Final** `Markdown` Answer', 'folded copy extracts raw Fiber markdown');
+
+  /* 3. Expanded -> native full copy passes through untouched */
+  bar.click();
+  assert.equal(bar.getAttribute('aria-expanded'), 'true');
+  copyBtn.click();
+  assert.equal(
+    copied[copied.length - 1],
+    'Intermediate narration\n\nFinal DOM Answer',
+    'expanded copy preserves full native clipboard payload'
+  );
+
+  /* 4. Re-folded -> smart final-answer copy resumes */
+  bar.click();
+  assert.equal(bar.getAttribute('aria-expanded'), 'false');
+  copyBtn.click();
+  assert.equal(copied[copied.length - 1], '**Final** `Markdown` Answer', 're-folded copy resumes final-answer-only override');
+
+  /* 5. Disposal restores original clipboard.writeText cleanly */
+  h.cleanups.forEach((fn) => fn());
+  assert.equal(h.window.navigator.clipboard.writeText, origWriteText, 'dispose restores original clipboard.writeText');
+  h.close();
+});
