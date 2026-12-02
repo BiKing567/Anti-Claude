@@ -901,14 +901,123 @@
 
   function clearTurnProcFold(turnEl) {
     if (!turnEl) return;
+    delete turnEl._agFinalAnswerEl;
     turnEl.querySelectorAll('[data-ag-proc-hidden]').forEach((el) => el.removeAttribute('data-ag-proc-hidden'));
     turnEl.querySelectorAll('.ag-turn-proc-bar').forEach((el) => el.remove());
   }
 
   function clearAllTurnProcFolds() {
+    document.querySelectorAll('[data-testid="agent-response"]').forEach((el) => {
+      delete el._agFinalAnswerEl;
+    });
     document.querySelectorAll('[data-ag-proc-hidden]').forEach((el) => el.removeAttribute('data-ag-proc-hidden'));
     document.querySelectorAll('.ag-turn-proc-bar').forEach((el) => el.remove());
   }
+
+  let pendingTurnCopyOverride = null;
+  let restoreTurnCopyClipboardHook = null;
+
+  function ensureTurnCopyClipboardHook() {
+    if (restoreTurnCopyClipboardHook) return true;
+    if (typeof navigator !== 'object' || !navigator || !navigator.clipboard) return false;
+    const clip = navigator.clipboard;
+    const origWrite = clip.writeText;
+    if (typeof origWrite !== 'function') return false;
+    const hadOwn = Object.prototype.hasOwnProperty.call(clip, 'writeText');
+    const wrapped = function (text) {
+      if (pendingTurnCopyOverride) {
+        const overrideText = pendingTurnCopyOverride.text;
+        cancelLater(pendingTurnCopyOverride.timer);
+        pendingTurnCopyOverride = null;
+        return origWrite.call(this, overrideText);
+      }
+      return origWrite.call(this, text);
+    };
+    try {
+      clip.writeText = wrapped;
+      if (clip.writeText !== wrapped) return false;
+      restoreTurnCopyClipboardHook = () => {
+        try {
+          if (clip.writeText === wrapped) {
+            if (hadOwn) clip.writeText = origWrite;
+            else delete clip.writeText;
+          }
+        } catch {}
+        restoreTurnCopyClipboardHook = null;
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function extractTurnFinalAnswerMarkdown(finalEl) {
+    if (!finalEl) return '';
+    const seenNodes = new Set();
+    const mdSet = new Set();
+    const parts = [];
+    const nodes = [finalEl, ...finalEl.querySelectorAll('[data-markdown-root], .prose')];
+    for (const n of nodes) {
+      if (!n || seenNodes.has(n)) continue;
+      seenNodes.add(n);
+      const fk = Object.keys(n).find((k) => k.startsWith('__reactFiber$'));
+      let f = fk ? n[fk] : null;
+      for (let d = 0; d < 10 && f; d++, f = f.return) {
+        const md = f.memoizedProps && f.memoizedProps.markdown;
+        if (typeof md === 'string' && md.trim()) {
+          const trimmed = md.trim();
+          if (!mdSet.has(trimmed)) {
+            mdSet.add(trimmed);
+            parts.push(trimmed);
+          }
+          break;
+        }
+      }
+    }
+    if (parts.length) return parts.join('\n\n');
+    return (finalEl.innerText || finalEl.textContent || '').trim();
+  }
+
+  function findTurnForToolbarCopyButton(btn) {
+    if (!btn || !btn.closest) return null;
+    const toolbar = btn.closest('[data-testid="cascade-system-message-toolbar"]');
+    if (!toolbar) return null;
+    const tipId = btn.getAttribute('data-tooltip-id') || '';
+    const aria = (btn.getAttribute('aria-label') || '').trim();
+    const title = (btn.getAttribute('title') || '').trim();
+    if (!tipId.startsWith('copy-') && !/^(?:Copy|复制)$/i.test(aria) && !/^(?:Copy|复制)$/i.test(title)) {
+      return null;
+    }
+    let cur = toolbar.closest('fieldset') || toolbar.parentElement;
+    while (cur && cur.previousElementSibling) {
+      cur = cur.previousElementSibling;
+      if (cur.matches && cur.matches('[data-testid="agent-response"]')) return cur;
+      const nested = cur.querySelector && cur.querySelector('[data-testid="agent-response"]');
+      if (nested) return nested;
+    }
+    return null;
+  }
+
+  const onTurnCopyClickCapture = (e) => {
+    if (disposed || !FEAT.turnEndFold || FEAT.stepUnfold) return;
+    const btn = e.target && e.target.closest && e.target.closest('button');
+    if (!btn) return;
+    const turnEl = findTurnForToolbarCopyButton(btn);
+    if (!turnEl) return;
+    const bar = turnEl.querySelector(':scope > div > .ag-turn-proc-bar, .ag-turn-proc-bar');
+    if (!bar || bar.getAttribute('aria-expanded') !== 'false') return;
+    const finalText = extractTurnFinalAnswerMarkdown(turnEl._agFinalAnswerEl);
+    if (!finalText) return;
+    if (!ensureTurnCopyClipboardHook()) return;
+    if (pendingTurnCopyOverride) cancelLater(pendingTurnCopyOverride.timer);
+    pendingTurnCopyOverride = {
+      text: finalText,
+      timer: later(() => {
+        pendingTurnCopyOverride = null;
+      }, 500)
+    };
+  };
+  document.addEventListener('click', onTurnCopyClickCapture, true);
 
   function onTurnProcBarClick(e) {
     e.preventDefault();
@@ -987,6 +1096,7 @@
     const finalHead = (blocks[lastAnswerIdx].textContent || '').trim().slice(0, 64);
     const key = `${labelBase}|${finalHead}`;
     const expanded = turnProcExpandedKeys.has(key);
+    turnEl._agFinalAnswerEl = blocks[lastAnswerIdx];
 
     for (let j = 0; j < blocks.length; j++) {
       if (j < lastAnswerIdx) {
@@ -7646,8 +7756,8 @@
           'turnEndFold',
           '回合结束收起全部过程（Codex 模式）',
           'Collapse Process on Turn End (Codex Mode)',
-          '执行中保留实时汇报与步骤流；回合结束后自动将最终回答前的思考、旁白与工具栏收起为单行开关（开启后自动关闭「自动展开回合步骤折叠」）',
-          'Keeps live narration and steps visible while working; collapses preceding thinking, narration, and tool wrappers into a single toggle once the final answer arrives (automatically disables Auto-Expand Turn Steps)'
+          '执行中保留实时汇报与步骤流；回合结束后自动将最终回答前的思考、旁白与工具栏收起为单行开关，折叠时点击复制仅复制最终回答，展开后复制完整内容（开启后自动关闭「自动展开回合步骤折叠」）',
+          'Keeps live narration and steps visible while working; collapses preceding thinking, narration, and tool wrappers into a single toggle once the final answer arrives, copying only the final answer while folded and the full turn when expanded (automatically disables Auto-Expand Turn Steps)'
         ],
         [
           'claudeUxRunningTimer',
@@ -15457,6 +15567,12 @@
     }
     taggedBrowserHoleBodies.clear();
     document.querySelectorAll('[data-ag-has-tools]').forEach((el) => el.removeAttribute('data-ag-has-tools'));
+    if (pendingTurnCopyOverride) {
+      cancelLater(pendingTurnCopyOverride.timer);
+      pendingTurnCopyOverride = null;
+    }
+    if (restoreTurnCopyClipboardHook) restoreTurnCopyClipboardHook();
+    document.removeEventListener('click', onTurnCopyClickCapture, true);
     document.removeEventListener('click', onDocClick, true);
     document.removeEventListener('pointerdown', onOutsidePopoverPointerDown, true);
     document.removeEventListener('keydown', onPopoverKeyDown, true);
