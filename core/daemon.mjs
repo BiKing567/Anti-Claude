@@ -97,7 +97,8 @@ const ALLOWED_UI_MODULE_KEYS = new Set([
   'claudeUxHideSidebarProjects',
   'claudeUxCustomizations',
   'claudeUxCodeFold',
-  'claudeUxOverviewPanel'
+  'claudeUxOverviewPanel',
+  'claudeUxFileCards'
 ]);
 const VALID_CJK_SCALES = new Set(['94.5', '95', '100']);
 const INLINE_TEXT_EXTS = new Set([
@@ -1707,19 +1708,11 @@ function resolveRealPathBestEffort(absPath) {
   return resolved;
 }
 
-function getBlockedSystemPrefixes() {
+function getOsAndCredentialPrefixes() {
   const resolvedHome = path.resolve(HOME);
   const realHome = resolveRealPathBestEffort(resolvedHome);
   const homes = resolvedHome === realHome ? [resolvedHome] : [resolvedHome, realHome];
   const prefixes = [
-    STATE_DIR,
-    resolveRealPathBestEffort(STATE_DIR),
-    GLOBAL_SKILLS_DIR,
-    resolveRealPathBestEffort(GLOBAL_SKILLS_DIR),
-    GLOBAL_AGENTS_DIR,
-    resolveRealPathBestEffort(GLOBAL_AGENTS_DIR),
-    SIDECARS_DIR,
-    resolveRealPathBestEffort(SIDECARS_DIR),
     '/System',
     '/bin',
     '/sbin',
@@ -1744,17 +1737,30 @@ function getBlockedSystemPrefixes() {
   return prefixes;
 }
 
-export function isSensitiveSourcePath(absPath) {
-  if (!absPath || !path.isAbsolute(absPath)) return true;
+function getBlockedSystemPrefixes() {
+  return [
+    STATE_DIR,
+    resolveRealPathBestEffort(STATE_DIR),
+    GLOBAL_SKILLS_DIR,
+    resolveRealPathBestEffort(GLOBAL_SKILLS_DIR),
+    GLOBAL_AGENTS_DIR,
+    resolveRealPathBestEffort(GLOBAL_AGENTS_DIR),
+    SIDECARS_DIR,
+    resolveRealPathBestEffort(SIDECARS_DIR),
+    ...getOsAndCredentialPrefixes()
+  ];
+}
+
+function matchesBlockedPrefixesOrCredFiles(absPath, blockedPrefixes) {
+  if (!absPath || !path.isAbsolute(absPath) || String(absPath).includes('\0')) return true;
   const candidates = [path.resolve(absPath), resolveRealPathBestEffort(absPath)];
-  const blockedPrefixes = getBlockedSystemPrefixes();
   for (const cand of candidates) {
     const normCand = normalizePathForCompare(cand);
     for (const blocked of blockedPrefixes) {
       const normBlocked = normalizePathForCompare(blocked);
       if (normCand === normBlocked || isPathInsideDir(normBlocked, normCand)) return true;
     }
-    /* Block common credential/key files directly under HOME */
+    /* Block common credential/key files directly under HOME or any folder */
     const base = path.basename(cand).toLowerCase();
     if (
       base === '.netrc' ||
@@ -1769,6 +1775,14 @@ export function isSensitiveSourcePath(absPath) {
     }
   }
   return false;
+}
+
+export function isBlockedOsOrCredentialPath(absPath) {
+  return matchesBlockedPrefixesOrCredFiles(absPath, getOsAndCredentialPrefixes());
+}
+
+export function isSensitiveSourcePath(absPath) {
+  return matchesBlockedPrefixesOrCredFiles(absPath, getBlockedSystemPrefixes());
 }
 
 export function isSafeProjectDir(absDir) {
@@ -2802,6 +2816,295 @@ function revealLocalPath(rawPath, { openFolderContents = false } = {}) {
   return { ok: true };
 }
 
+let cachedVsCodeInfo = null;
+let cachedVsCodeTs = 0;
+
+function findVsCodeCommand() {
+  if (cachedVsCodeInfo && Date.now() - cachedVsCodeTs < 30000) return cachedVsCodeInfo;
+  let found = null;
+  if (process.platform === 'win32') {
+    const candidates = [
+      path.join(process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local'), 'Programs', 'Microsoft VS Code', 'Code.exe'),
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft VS Code', 'Code.exe'),
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft VS Code', 'Code.exe')
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) {
+        found = { kind: 'exe', cmd: c };
+        break;
+      }
+    }
+    if (!found) {
+      try {
+        const out = execFileSync('where', ['code.cmd'], { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        const first = out.split(/\r?\n/)[0]?.trim();
+        if (first && fs.existsSync(first)) found = { kind: 'cmd', cmd: first };
+      } catch {}
+    }
+  } else if (process.platform === 'darwin') {
+    const appPaths = ['/Applications/Visual Studio Code.app', path.join(HOME, 'Applications', 'Visual Studio Code.app')];
+    for (const app of appPaths) {
+      if (fs.existsSync(app)) {
+        found = { kind: 'mac-app', cmd: app };
+        break;
+      }
+    }
+    if (!found) {
+      try {
+        const out = execFileSync('which', ['code'], { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        if (out && fs.existsSync(out)) found = { kind: 'bin', cmd: out };
+      } catch {}
+    }
+  } else {
+    try {
+      const out = execFileSync('which', ['code'], { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (out && fs.existsSync(out)) found = { kind: 'bin', cmd: out };
+    } catch {}
+  }
+  cachedVsCodeInfo = found;
+  cachedVsCodeTs = Date.now();
+  return found;
+}
+
+function resolveValidatedConversationPath(rawPath) {
+  const s = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!s || s.includes('\0')) return { ok: false, error: 'missing_path' };
+  const abs = path.resolve(s);
+  if (!path.isAbsolute(abs)) return { ok: false, error: 'invalid_path' };
+  if (isBlockedOsOrCredentialPath(abs)) return { ok: false, error: 'blocked_sensitive_path' };
+  const st = fs.statSync(abs, { throwIfNoEntry: false });
+  if (!st) return { ok: false, error: 'not_found' };
+  return { ok: true, abs, st };
+}
+
+export function statConversationPaths(rawPaths) {
+  const list = Array.isArray(rawPaths) ? rawPaths.slice(0, 48) : [];
+  const stats = {};
+  for (const raw of list) {
+    if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) continue;
+    const abs = path.resolve(raw.trim());
+    if (isBlockedOsOrCredentialPath(abs)) {
+      stats[raw] = { exists: false, blocked: true };
+      continue;
+    }
+    const st = fs.statSync(abs, { throwIfNoEntry: false });
+    if (!st) {
+      stats[raw] = { exists: false };
+      continue;
+    }
+    stats[raw] = {
+      exists: true,
+      isDir: st.isDirectory(),
+      isFile: st.isFile(),
+      size: st.isFile() ? st.size : 0,
+      ext: st.isDirectory() ? '' : path.extname(abs).toLowerCase()
+    };
+  }
+  return {
+    ok: true,
+    platform: process.platform,
+    hasVsCode: Boolean(findVsCodeCommand()),
+    stats
+  };
+}
+
+function openLocalFileWithDefault(abs) {
+  const st = fs.statSync(abs, { throwIfNoEntry: false });
+  if (!st) return { ok: false, error: 'not_found' };
+  if (process.platform === 'win32') {
+    if (st.isDirectory()) {
+      execFile('explorer.exe', [abs], () => {});
+      return { ok: true };
+    }
+    execFile(
+      'powershell',
+      ['-NoProfile', '-Command', 'Start-Process -LiteralPath $env:ANTI_CLAUDE_OPEN_TARGET'],
+      { env: Object.assign({}, process.env, { ANTI_CLAUDE_OPEN_TARGET: abs }), windowsHide: true },
+      () => {}
+    );
+    return { ok: true };
+  }
+  if (process.platform === 'darwin') {
+    execFile('open', [abs], () => {});
+    return { ok: true };
+  }
+  execFile('xdg-open', [abs], () => {});
+  return { ok: true };
+}
+
+function openLocalFileInVsCode(abs) {
+  const vs = findVsCodeCommand();
+  if (!vs) return { ok: false, error: 'vscode_not_found' };
+  if (vs.kind === 'mac-app') {
+    execFile('open', ['-a', vs.cmd, abs], () => {});
+    return { ok: true };
+  }
+  if (vs.kind === 'cmd') {
+    execFile('cmd.exe', ['/c', vs.cmd, abs], { windowsHide: true }, () => {});
+    return { ok: true };
+  }
+  execFile(vs.cmd, [abs], { windowsHide: true }, () => {});
+  return { ok: true };
+}
+
+function detectOpenWithApps(abs, isDir) {
+  const apps = [];
+  apps.push({ id: 'default', labelZh: '系统默认程序', labelEn: 'Default App' });
+  if (findVsCodeCommand()) {
+    apps.push({ id: 'vscode', labelZh: 'Visual Studio Code', labelEn: 'Visual Studio Code' });
+  }
+  if (!isDir) {
+    if (process.platform === 'win32') {
+      apps.push({ id: 'notepad', labelZh: '记事本', labelEn: 'Notepad' });
+      const edge = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe');
+      const chrome = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe');
+      if (fs.existsSync(chrome)) apps.push({ id: 'chrome', labelZh: 'Google Chrome', labelEn: 'Google Chrome' });
+      if (fs.existsSync(edge)) apps.push({ id: 'edge', labelZh: 'Microsoft Edge', labelEn: 'Microsoft Edge' });
+    } else if (process.platform === 'darwin') {
+      apps.push({ id: 'textedit', labelZh: '文本编辑', labelEn: 'TextEdit' });
+      apps.push({ id: 'safari', labelZh: 'Safari 浏览器', labelEn: 'Safari' });
+    }
+  }
+  return { ok: true, apps, supportsSystemChooser: process.platform === 'win32' && !isDir };
+}
+
+function openLocalFileWithApp(abs, appId) {
+  if (appId === 'default') return openLocalFileWithDefault(abs);
+  if (appId === 'vscode') return openLocalFileInVsCode(abs);
+  if (process.platform === 'win32') {
+    if (appId === 'notepad') {
+      execFile('notepad.exe', [abs], () => {});
+      return { ok: true };
+    }
+    if (appId === 'edge') {
+      const edge = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe');
+      if (!fs.existsSync(edge)) return { ok: false, error: 'app_not_found' };
+      execFile(edge, [abs], () => {});
+      return { ok: true };
+    }
+    if (appId === 'chrome') {
+      const chrome = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe');
+      if (!fs.existsSync(chrome)) return { ok: false, error: 'app_not_found' };
+      execFile(chrome, [abs], () => {});
+      return { ok: true };
+    }
+    if (appId === 'system-chooser') {
+      execFile('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', abs], () => {});
+      return { ok: true };
+    }
+  } else if (process.platform === 'darwin') {
+    if (appId === 'textedit') {
+      execFile('open', ['-a', 'TextEdit', abs], () => {});
+      return { ok: true };
+    }
+    if (appId === 'safari') {
+      execFile('open', ['-a', 'Safari', abs], () => {});
+      return { ok: true };
+    }
+  }
+  return { ok: false, error: `unknown_app:${appId}` };
+}
+
+function saveLocalFileAsNative(abs) {
+  return new Promise((resolve) => {
+    const st = fs.statSync(abs, { throwIfNoEntry: false });
+    if (!st) return resolve({ ok: false, error: 'not_found' });
+    if (st.isDirectory()) return resolve({ ok: false, error: 'is_directory' });
+    const baseName = path.basename(abs);
+    const dirName = path.dirname(abs);
+    const ext = path.extname(baseName);
+    const copyTo = (destPath) => {
+      if (!destPath) return resolve({ ok: true, canceled: true });
+      const resolvedDest = path.resolve(destPath);
+      if (isBlockedOsOrCredentialPath(resolvedDest)) {
+        return resolve({ ok: false, error: 'blocked_sensitive_path' });
+      }
+      try {
+        fs.mkdirSync(path.dirname(resolvedDest), { recursive: true });
+        fs.copyFileSync(abs, resolvedDest);
+        return resolve({ ok: true, canceled: false, destPath: resolvedDest });
+      } catch (err) {
+        return resolve({ ok: false, error: String(err?.message || err) });
+      }
+    };
+
+    if (process.platform === 'win32') {
+      const filterStr = ext
+        ? `${ext.slice(1).toUpperCase()} (*${ext})|*${ext}|All Files (*.*)|*.*`
+        : 'All Files (*.*)|*.*';
+      const ps = [
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$dlg = New-Object System.Windows.Forms.SaveFileDialog',
+        '$dlg.InitialDirectory = $env:ANTI_CLAUDE_SAVE_DIR',
+        '$dlg.FileName = $env:ANTI_CLAUDE_SAVE_NAME',
+        '$dlg.Filter = $env:ANTI_CLAUDE_SAVE_FILTER',
+        '$dlg.OverwritePrompt = $true',
+        'if ($dlg.ShowDialog() -eq "OK") { [Console]::Out.Write($dlg.FileName) }'
+      ].join('; ');
+      execFile(
+        'powershell',
+        ['-NoProfile', '-STA', '-Command', ps],
+        {
+          encoding: 'utf8',
+          timeout: 120000,
+          env: Object.assign({}, process.env, {
+            ANTI_CLAUDE_SAVE_DIR: dirName,
+            ANTI_CLAUDE_SAVE_NAME: baseName,
+            ANTI_CLAUDE_SAVE_FILTER: filterStr
+          })
+        },
+        (err, stdout) => {
+          if (err || !stdout) return resolve({ ok: true, canceled: true });
+          copyTo(String(stdout).trim());
+        }
+      );
+      return;
+    }
+    if (process.platform === 'darwin') {
+      execFile(
+        'osascript',
+        [
+          '-e',
+          'activate',
+          '-e',
+          `POSIX path of (choose file name with prompt "另存为" default name ${JSON.stringify(baseName)} default location (POSIX file ${JSON.stringify(dirName)}))`
+        ],
+        { encoding: 'utf8', timeout: 120000 },
+        (err, stdout, stderr) => {
+          if (err) {
+            const msg = `${err.message || ''}\n${stderr || ''}`;
+            if (/User canceled|-128/i.test(msg)) return resolve({ ok: true, canceled: true });
+            return resolve({ ok: false, error: msg.trim() || 'save_as_failed' });
+          }
+          copyTo(String(stdout || '').trim());
+        }
+      );
+      return;
+    }
+    resolve({ ok: false, error: 'unsupported_platform' });
+  });
+}
+
+export function readConversationFileContent(rawPath) {
+  const v = resolveValidatedConversationPath(rawPath);
+  if (!v.ok) return v;
+  if (v.st.isDirectory()) return { ok: false, error: 'is_directory' };
+  if (!v.st.isFile()) return { ok: false, error: 'not_a_file' };
+  const maxBytes = 2 * 1024 * 1024;
+  if (v.st.size > maxBytes) return { ok: false, error: 'file_too_large', size: v.st.size };
+  try {
+    const buf = fs.readFileSync(v.abs);
+    const probeLen = Math.min(buf.length, 8192);
+    for (let i = 0; i < probeLen; i++) {
+      if (buf[i] === 0) return { ok: false, error: 'binary_file' };
+    }
+    return { ok: true, content: buf.toString('utf8'), size: buf.length };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
 function formatYamlScalar(raw, alwaysQuote = false) {
   const s = String(raw ?? '').replace(/\r?\n/g, ' ').trim();
   if (
@@ -3471,6 +3774,22 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
         return { reqId, result: { ok: false, error: 'path_outside_project' } };
       }
       return { reqId, result: revealLocalPath(absTarget, { openFolderContents: Boolean(payload?.openFolder) }) };
+    }
+    if (action === 'statPaths') {
+      return { reqId, result: statConversationPaths(payload?.paths) };
+    }
+    if (action === 'fileMenuAction') {
+      const op = typeof payload?.op === 'string' ? payload.op.trim() : '';
+      const v = resolveValidatedConversationPath(payload?.targetPath);
+      if (!v.ok) return { reqId, result: v };
+      if (op === 'open') return { reqId, result: openLocalFileWithDefault(v.abs) };
+      if (op === 'vscode') return { reqId, result: openLocalFileInVsCode(v.abs) };
+      if (op === 'listOpenWith') return { reqId, result: detectOpenWithApps(v.abs, v.st.isDirectory()) };
+      if (op === 'openWithApp') return { reqId, result: openLocalFileWithApp(v.abs, String(payload?.appId || '')) };
+      if (op === 'saveAs') return { reqId, result: await saveLocalFileAsNative(v.abs) };
+      if (op === 'readContent') return { reqId, result: readConversationFileContent(v.abs) };
+      if (op === 'reveal') return { reqId, result: revealLocalPath(v.abs, { openFolderContents: false }) };
+      return { reqId, result: { ok: false, error: `unknown_file_op:${op}` } };
     }
     return { reqId, result: { ok: false, error: `unknown_action:${action}` } };
   } catch (err) {

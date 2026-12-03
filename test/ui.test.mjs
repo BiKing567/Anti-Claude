@@ -2019,3 +2019,181 @@ test('turnEndFold: toolbar copy button copies only final answer while folded and
   assert.equal(h.window.navigator.clipboard.writeText, origWriteText, 'dispose restores original clipboard.writeText');
   h.close();
 });
+
+test('fileCards: merges edited turnDiff + final-answer file links, keeps native review card, and powers Open/context menus', { skip }, async () => {
+  const html = `
+    <section>
+      <div>
+        <div data-testid="agent-response">
+          <h6 class="sr-only">Agent responded</h6>
+          <div>
+            <div class="flex flex-row"><div data-testid="thinking-collapsible-trigger">Thought for 2s</div></div>
+            <div class="relative"><button data-testid="worked-for-collapsible" aria-expanded="false">Worked for 15s</button><div><span>Edited</span></div></div>
+            <div class="px-2 py-1">
+              <div data-markdown-root="" class="prose">
+                Updated <bdi class="context-scope-mention">app.css</bdi> and generated <a href="file:///tmp/demo/report.pdf">report.pdf</a> and inline <code>app.css</code>.
+              </div>
+            </div>
+          </div>
+          <div data-testid="turn-cards-container">
+            <div data-testid="changed-files-card">1 file changed</div>
+          </div>
+        </div>
+      </div>
+      <div id="antigravity.agentSidePanelInputBox"></div>
+    </section>
+  `;
+  const h = mount(html, { modules: { claudeUxStepUnfold: false, claudeUxTurnEndFold: true, claudeUxFileCards: true } });
+
+  /* Attach React fiber props on changed-files-card and bdi mention */
+  const diffCard = h.doc.querySelector('[data-testid="changed-files-card"]');
+  diffCard.__reactFiber$test = {
+    memoizedProps: {
+      turnDiff: {
+        fileDiffs: {
+          'file:///tmp/demo/app.css': { additions: 12, deletions: 3 }
+        }
+      }
+    },
+    return: null
+  };
+  const bdi = h.doc.querySelector('bdi.context-scope-mention');
+  bdi.__reactFiber$test = {
+    memoizedProps: { href: 'file:///tmp/demo/app.css#L10-L20' },
+    return: null
+  };
+
+  const rpcCalls = [];
+  const copied = [];
+  Object.defineProperty(h.window.navigator, 'clipboard', {
+    value: {
+      writeText: async (t) => {
+        copied.push(t);
+      }
+    },
+    configurable: true,
+    writable: true
+  });
+  h.window.__agProjectCall = async (action, payload) => {
+    rpcCalls.push({ action, payload });
+    if (action === 'statPaths') {
+      const stats = {};
+      for (const p of payload.paths || []) {
+        stats[p] = { exists: true, isDir: false, isFile: true, size: 128 };
+      }
+      return { ok: true, platform: 'win32', hasVsCode: true, stats };
+    }
+    if (action === 'fileMenuAction' && payload.op === 'listOpenWith') {
+      return {
+        ok: true,
+        supportsSystemChooser: true,
+        apps: [
+          { id: 'default', labelZh: '系统默认程序', labelEn: 'Default App' },
+          { id: 'vscode', labelZh: 'Visual Studio Code', labelEn: 'Visual Studio Code' }
+        ]
+      };
+    }
+    if (action === 'fileMenuAction' && payload.op === 'readContent') {
+      return { ok: true, content: 'body { color: #191918; }' };
+    }
+    return { ok: true };
+  };
+
+  h.window.__t.syncStepStream();
+  await h.microtasks();
+  await h.microtasks();
+  h.flushFrames();
+
+  const filesCard = h.doc.querySelector('.ag-turn-files-card');
+  assert.ok(filesCard, 'bottom file cards container mounted');
+  assert.ok(h.doc.querySelector('[data-testid="changed-files-card"]'), 'native changed-files review card preserved');
+  const rows = [...filesCard.querySelectorAll('.ag-tf-row')];
+  assert.equal(rows.length, 2, 'deduplicates app.css (#L10-L20 vs turnDiff) and includes report.pdf');
+  assert.equal(rows[0].querySelector('.ag-tf-name').textContent, 'app.css');
+  assert.match(rows[0].querySelector('.ag-tf-sub').textContent, /\+12.*-3/);
+  assert.equal(rows[1].querySelector('.ag-tf-name').textContent, 'report.pdf');
+  assert.equal(rows[1].querySelector('.ag-tf-icon').getAttribute('data-kind'), 'pdf');
+
+  /* Clicking Open triggers default open action */
+  rows[1].querySelector('[data-ag-tf-open]').click();
+  assert.ok(rpcCalls.some((c) => c.action === 'fileMenuAction' && c.payload.op === 'open' && /report\.pdf$/.test(c.payload.targetPath)));
+
+  /* Clicking chevron opens 7-item action menu */
+  rows[0].querySelector('[data-ag-tf-more]').click();
+  const menu = h.doc.getElementById('ag-file-action-menu');
+  assert.ok(menu, 'file action menu rendered');
+  const acts = [...menu.querySelectorAll('[data-ag-fm-act]')].map((b) => b.getAttribute('data-ag-fm-act'));
+  assert.deepEqual(acts, ['open', 'vscode', 'openWith', 'saveAs', 'copyPath', 'copyContent', 'reveal']);
+
+  /* Open With submenu loads detected apps + system chooser */
+  menu.querySelector('[data-ag-fm-act="openWith"]').click();
+  await h.microtasks();
+  await h.microtasks();
+  const sub = h.doc.getElementById('ag-file-openwith-sub');
+  assert.ok(sub, 'Open With submenu rendered');
+  assert.ok(sub.querySelector('[data-ag-ow-app="system-chooser"]'));
+
+  /* Copy Path and Copy File Contents work */
+  menu.querySelector('[data-ag-fm-act="copyPath"]').click();
+  await h.microtasks();
+  assert.ok(/app\.css$/.test(copied[0]));
+
+  rows[0].querySelector('[data-ag-tf-more]').click();
+  h.doc.querySelector('#ag-file-action-menu [data-ag-fm-act="copyContent"]').click();
+  await h.microtasks();
+  await h.microtasks();
+  assert.equal(copied[1], 'body { color: #191918; }');
+
+  /* Right-clicking inline bdi mention opens the same menu */
+  const ctxEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 });
+  bdi.dispatchEvent(ctxEv);
+  assert.equal(ctxEv.defaultPrevented, true, 'intercepts native contextmenu on filename mention');
+  assert.ok(h.doc.getElementById('ag-file-action-menu'));
+
+  /* Right-clicking matching inline <code> resolves to tracked file in same turn */
+  h.doc.getElementById('ag-file-action-menu').remove();
+  const inlineCode = h.doc.querySelector('.prose code');
+  const codeEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 140, clientY: 180 });
+  inlineCode.dispatchEvent(codeEv);
+  assert.equal(codeEv.defaultPrevented, true, 'intercepts contextmenu on matching inline code filename');
+  assert.ok(h.doc.getElementById('ag-file-action-menu'));
+
+  /* Clean disposal removes cards, menus, and listeners */
+  h.cleanups.forEach((fn) => fn());
+  assert.equal(h.doc.querySelector('.ag-turn-files-card'), null);
+  assert.equal(h.doc.getElementById('ag-file-action-menu'), null);
+  assert.equal(h.doc.getElementById('ag-file-openwith-sub'), null);
+  h.close();
+});
+
+test('daemon file action helpers enforce credential/OS boundaries and reject binary copyContent', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const osMod = await import('node:os');
+  const daemon = await import(pathToFileURL(path.join(REPO, 'core', 'daemon.mjs')).href);
+  assert.equal(daemon.isBlockedOsOrCredentialPath(path.join(osMod.homedir(), '.ssh', 'id_ed25519')), true);
+  assert.equal(daemon.isBlockedOsOrCredentialPath(path.join(osMod.homedir(), '.gemini', 'AGENTS.md')), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), 'ac-filecards-'));
+  try {
+    const txtFile = path.join(tmpDir, 'notes.md');
+    const binFile = path.join(tmpDir, 'sample.pdf');
+    fs.writeFileSync(txtFile, '# Hello\nWorld', 'utf8');
+    fs.writeFileSync(binFile, Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0x01, 0x02]));
+
+    const st = daemon.statConversationPaths([txtFile, binFile, path.join(tmpDir, 'missing.txt')]);
+    assert.equal(st.ok, true);
+    assert.equal(st.stats[txtFile].exists, true);
+    assert.equal(st.stats[txtFile].ext, '.md');
+    assert.equal(st.stats[path.join(tmpDir, 'missing.txt')].exists, false);
+
+    const txtRes = daemon.readConversationFileContent(txtFile);
+    assert.equal(txtRes.ok, true);
+    assert.equal(txtRes.content, '# Hello\nWorld');
+
+    const binRes = daemon.readConversationFileContent(binFile);
+    assert.equal(binRes.ok, false);
+    assert.equal(binRes.error, 'binary_file');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
