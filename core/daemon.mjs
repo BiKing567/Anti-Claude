@@ -2798,7 +2798,7 @@ function pickLocalFolderNative() {
   });
 }
 
-const WIN32_UI_ACTIVATOR_CS = `
+const WIN32_UI_ACTIVATOR_CS = String.raw`
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -2819,15 +2819,15 @@ public static class Win32UiActivator {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool AllowSetForegroundWindow(int dwProcessId);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool EnumThreadWindows(uint dwThreadId, EnumWindowsProc lpfn, IntPtr lParam);
@@ -3045,7 +3045,7 @@ public static class Win32UiActivator {
 
     IntPtr foundHwnd = IntPtr.Zero;
     var sw = Stopwatch.StartNew();
-    while (sw.ElapsedMilliseconds < 1800) {
+    while (sw.ElapsedMilliseconds < 2600) {
       Thread.Sleep(60);
       var nowList = SnapshotTopWindows();
 
@@ -3077,7 +3077,7 @@ public static class Win32UiActivator {
       }
       if (foundHwnd != IntPtr.Zero) break;
 
-      if (sw.ElapsedMilliseconds >= 300) {
+      if (sw.ElapsedMilliseconds >= 500) {
         string titleHint = (effectiveMode == "explorer-select" && !string.IsNullOrEmpty(dirName)) ? dirName : baseName;
         foreach (var w in nowList) {
           if (IsSelfWindow(w, fgPid, fgProc) || IsTransientConsoleProc(w.Proc)) continue;
@@ -3093,7 +3093,7 @@ public static class Win32UiActivator {
         }
         if (foundHwnd != IntPtr.Zero) break;
 
-        if (hints.Length > 0) {
+        if (hints.Length > 0 && sw.ElapsedMilliseconds >= 1100) {
           foreach (var w in nowList) {
             if (IsSelfWindow(w, fgPid, fgProc) || IsTransientConsoleProc(w.Proc)) continue;
             if (!MatchesHint(w.Proc, hints)) continue;
@@ -3108,8 +3108,9 @@ public static class Win32UiActivator {
 
     if (foundHwnd != IntPtr.Zero) {
       ForceForeground(foundHwnd);
-      Thread.Sleep(120);
-      if (IsWindow(foundHwnd) && fgHwnd != IntPtr.Zero && GetForegroundWindow() == fgHwnd) {
+      Thread.Sleep(110);
+      if (IsWindow(foundHwnd) && GetForegroundWindow() != foundHwnd) {
+        Thread.Sleep(60);
         ForceForeground(foundHwnd);
       }
       return "OK:" + foundHwnd.ToInt64().ToString();
@@ -3135,6 +3136,8 @@ let win32UiWorkerBuf = '';
 let win32UiWorkerPending = null;
 let win32UiQueue = Promise.resolve();
 let win32UiExitHooked = false;
+let win32UiLastStderr = '';
+let win32UiLastExit = '';
 
 function cleanupWin32UiWorker() {
   if (win32UiWorkerProc) {
@@ -3157,6 +3160,8 @@ function ensureWin32UiWorker() {
     return win32UiWorkerProc;
   }
   cleanupWin32UiWorker();
+  win32UiLastStderr = '';
+  win32UiLastExit = '';
   if (!win32UiExitHooked) {
     win32UiExitHooked = true;
     process.once('exit', cleanupWin32UiWorker);
@@ -3183,9 +3188,17 @@ function ensureWin32UiWorker() {
     '}'
   ].join('\n');
   const child = spawn('powershell', ['-NoProfile', '-NoLogo', '-Command', psLoop], {
-    stdio: ['pipe', 'pipe', 'ignore'],
+    stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     env: Object.assign({}, process.env, { ANTI_CLAUDE_WIN32_CS: WIN32_UI_ACTIVATOR_CS })
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (d) => {
+    const txt = String(d || '').trim();
+    if (txt) {
+      win32UiLastStderr += (win32UiLastStderr ? '\n' : '') + txt;
+      console.error('[Anti-Claude Win32 Worker stderr]', txt);
+    }
   });
   win32UiWorkerProc = child;
   win32UiWorkerBuf = '';
@@ -3209,10 +3222,12 @@ function ensureWin32UiWorker() {
       resolve(parsed);
     }
   });
-  child.on('exit', () => {
+  child.on('exit', (code, sig) => {
+    win32UiLastExit = `code=${code} sig=${sig}`;
     if (win32UiWorkerProc === child) cleanupWin32UiWorker();
   });
-  child.on('error', () => {
+  child.on('error', (err) => {
+    win32UiLastExit = `err=${err?.message || err}`;
     if (win32UiWorkerProc === child) cleanupWin32UiWorker();
   });
   return child;
@@ -3224,12 +3239,13 @@ function runWin32LaunchAndRaise(spec) {
       const proc = ensureWin32UiWorker();
       if (!proc || !proc.stdin?.writable) return resolve(null);
       const timer = setTimeout(() => {
+        console.error('[Anti-Claude Win32] LaunchAndRaise timed out for mode=' + spec.mode);
         if (win32UiWorkerPending) {
           win32UiWorkerPending = null;
           cleanupWin32UiWorker();
           resolve(null);
         }
-      }, 6500);
+      }, 12000);
       win32UiWorkerPending = { resolve, timer };
       try {
         proc.stdin.write(`${encodeAsciiJson(spec)}\n`, 'utf8');
@@ -5144,6 +5160,13 @@ if (isMainModule) {
   } else {
     rebuildBundleIfNeeded();
     console.log(`[Anti-Claude Daemon] Started (${cachedVersion}) | userDir=${USER_DIR} | sqlite=${Boolean(DatabaseSync)}`);
+    if (process.platform === 'win32') {
+      setTimeout(() => {
+        try {
+          ensureWin32UiWorker();
+        } catch {}
+      }, 1500).unref();
+    }
     await sync();
     setInterval(sync, 2500);
   }

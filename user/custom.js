@@ -1465,7 +1465,7 @@
         .catch(() => showProjectsFloatingNotice(L('读取文件内容失败', 'Failed to read file contents'), 2000));
       return;
     }
-    const timeoutMs = op === 'saveAs' ? 125000 : 8000;
+    const timeoutMs = op === 'saveAs' ? 125000 : 15000;
     window
       .__agProjectCall('fileMenuAction', { op, targetPath: item.path, ...extra }, timeoutMs)
       .then((res) => {
