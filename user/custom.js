@@ -80,6 +80,7 @@
     hideSidebarProjects: effectiveModBool('claudeUxHideSidebarProjects', true),
     customizations: effectiveModBool('claudeUxCustomizations', true),
     codeFold: effectiveModBool('claudeUxCodeFold', true),
+    fileReveal: effectiveModBool('claudeUxFileReveal', true),
     overviewPanel: effectiveModBool('claudeUxOverviewPanel', true)
   };
   const L = (zh, en) => (FEAT.i18n ? zh : en);
@@ -5293,7 +5294,8 @@
           .map((p) => {
             const raw = String(p.fileUri || p.uri || 'file');
             const base = decodeURIComponent(raw.split('/').pop() || raw);
-            return `<span class="ag-claude-inline-file-chip">${escapeHtml(base)}</span>`;
+            const uriAttr = /^(?:file:\/\/|\/|[A-Za-z]:[\\/])/i.test(raw) ? ` data-uri="${escapeHtml(raw)}"` : '';
+            return `<span class="ag-claude-inline-file-chip"${uriAttr}>${escapeHtml(base)}</span>`;
           })
           .join('');
         const extra = stObj.preview.length > 8 ? `<span class="ag-claude-inline-file-chip">+${stObj.preview.length - 8}</span>` : '';
@@ -7761,7 +7763,7 @@
     return null;
   }
 
-  function buildLocalizedNativeMenuPayload(items, cbMap, prefix = 'cmi') {
+  function buildLocalizedNativeMenuPayload(items, cbMap, prefix = 'cmi', localize = FEAT.i18n) {
     const out = [];
     for (let idx = 0; idx < items.length; idx++) {
       const d = items[idx];
@@ -7779,29 +7781,455 @@
               : false;
       const entry = {
         id,
-        label: typeof d.label === 'string' ? translateNativeMenuLabel(d.label) : d.label,
+        label: typeof d.label === 'string' && localize && !d._skipI18n ? translateNativeMenuLabel(d.label) : d.label,
         type: d.type && d.type !== 'item' && d.type !== 'label' ? d.type : 'normal',
         checked: d.checked,
         disabled,
         accelerator: normalizeNativeMenuAccelerator(d.accelerator)
       };
       if (Array.isArray(d.items) && d.items.length > 0) {
-        entry.submenu = buildLocalizedNativeMenuPayload(d.items, cbMap, `${id}-sub`);
+        entry.submenu = buildLocalizedNativeMenuPayload(d.items, cbMap, `${id}-sub`, localize);
       }
       out.push(entry);
     }
     return out;
   }
 
+  /* ---- Session File Right-Click Reveal in OS File Manager (`claudeUxFileReveal`) ---- */
+  const NON_LOCAL_URI_SCHEME_RE =
+    /^(?:https?|mailto|slashcommand|recipe|ai-context-provider|dynamiccontext|sidequestionquote|vscode-terminal|customization|artifact|label|data|blob|javascript|about|chrome|plugin):/i;
+  const SPA_ROUTE_PATH_RE = /^\/(?:c\/|settings(?:\b|\/)|projects(?:\b|\/)|customizations(?:\b|\/)|automations(?:\b|\/))/i;
+  const DELETED_STEP_PREFIX_RE = /^(?:Deleted|Deleting|Canceled creation of|已删除|正在删除|已取消创建)\b/i;
+  const EXISTING_REVEAL_LABEL_RE =
+    /Reveal in Finder|Show in (?:File )?(?:Explorer|Manager)|在\s*(?:访达|Finder|(?:文件)?(?:资源)?管理器)\s*中(?:显示|打开|定位|查看)/i;
+
+  function detectHostOsPlatform() {
+    const plat = (typeof navigator !== 'undefined' && navigator && String(navigator.platform || '')) || '';
+    if (/Win/i.test(plat)) return 'win32';
+    if (/Mac|Darwin/i.test(plat)) return 'darwin';
+    if (/Linux/i.test(plat)) return 'linux';
+    const ua = (typeof navigator !== 'undefined' && navigator && String(navigator.userAgent || '')) || '';
+    if (/Windows|Win32|Win64|WOW64/i.test(ua)) return 'win32';
+    if (/Mac|Darwin/i.test(ua)) return 'darwin';
+    if (/Linux/i.test(ua)) return 'linux';
+    return 'darwin';
+  }
+
+  function getRevealInFileManagerLabel() {
+    const os = detectHostOsPlatform();
+    if (os === 'win32') return L('在文件管理器中打开', 'Show in File Explorer');
+    if (os === 'linux') return L('在文件管理器中打开', 'Show in File Manager');
+    return L('在 Finder 中打开', 'Reveal in Finder');
+  }
+
+  function computeParentFileUri(fileUri) {
+    const raw = String(fileUri || '').trim();
+    if (!/^file:\/\//i.test(raw)) return '';
+    if (/^file:\/\/\/(?:[A-Za-z]:\/?)?$/i.test(raw)) return raw;
+    const stripped = raw.replace(/\/+$/, '');
+    const protoEnd = raw.indexOf('://') + 3;
+    const lastSlash = stripped.lastIndexOf('/');
+    if (lastSlash <= protoEnd) return 'file:///';
+    const parent = stripped.slice(0, lastSlash);
+    if (/^file:\/\/\/[A-Za-z]:$/i.test(parent)) return `${parent}/`;
+    if (/^file:\/\/[^/]+$/i.test(parent)) return raw;
+    return parent;
+  }
+
+  function encodePosixSegmentsToUriPath(posixPath) {
+    return String(posixPath || '')
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+  }
+
+  function normalizeSessionFileTarget(rawInput, opts = {}) {
+    if (typeof rawInput !== 'string') return null;
+    const s = rawInput.trim();
+    if (!s || s === 'quote' || NON_LOCAL_URI_SCHEME_RE.test(s)) return null;
+
+    let fileUri = '';
+    let fsPath = '';
+
+    if (/^file:\/\//i.test(s)) {
+      const noFrag = s.split('#')[0].split('?')[0];
+      try {
+        const u = new URL(noFrag);
+        if (u.protocol !== 'file:') return null;
+        const decodedPathname = decodeURIComponent(u.pathname || '');
+        if (u.hostname && u.hostname.toLowerCase() !== 'localhost') {
+          if (!decodedPathname || decodedPathname === '/') return null;
+          fsPath = `\\\\${u.hostname}${decodedPathname.replace(/\//g, '\\')}`;
+          fileUri = `file://${u.hostname}${encodePosixSegmentsToUriPath(decodedPathname)}`;
+        } else if (/^\/[A-Za-z]:/.test(decodedPathname)) {
+          const rawWin = decodedPathname.slice(1);
+          const drive = rawWin[0].toUpperCase();
+          const rest = rawWin.slice(2).replace(/\\/g, '/');
+          const cleanRest = rest ? (rest.startsWith('/') ? rest : `/${rest}`) : '/';
+          fsPath = `${drive}:${cleanRest.replace(/\//g, '\\')}`;
+          fileUri = `file:///${drive}:${encodePosixSegmentsToUriPath(cleanRest)}`;
+        } else {
+          if (!decodedPathname || !decodedPathname.startsWith('/')) return null;
+          fsPath = decodedPathname;
+          fileUri = `file://${encodePosixSegmentsToUriPath(decodedPathname)}`;
+        }
+      } catch {
+        return null;
+      }
+    } else if (opts.allowBarePath) {
+      const cleanBare = s.split('#')[0].split('?')[0].replace(/:\d+(?::\d+)?$/, '');
+      if (/^[A-Za-z]:[\\/]/.test(cleanBare)) {
+        const drive = cleanBare[0].toUpperCase();
+        const rest = cleanBare.slice(2).replace(/\\/g, '/');
+        const cleanRest = rest.startsWith('/') ? rest : `/${rest}`;
+        fsPath = `${drive}:${cleanRest.replace(/\//g, '\\')}`;
+        fileUri = `file:///${drive}:${encodePosixSegmentsToUriPath(cleanRest)}`;
+      } else if (/^\\\\[^\\]+\\[^\\]+/.test(cleanBare)) {
+        const withoutSlashes = cleanBare.slice(2);
+        const firstSep = withoutSlashes.indexOf('\\');
+        if (firstSep <= 0) return null;
+        const host = withoutSlashes.slice(0, firstSep);
+        const restPosix = withoutSlashes.slice(firstSep).replace(/\\/g, '/');
+        fsPath = `\\\\${host}${restPosix.replace(/\//g, '\\')}`;
+        fileUri = `file://${host}${encodePosixSegmentsToUriPath(restPosix)}`;
+      } else if (/^\/(?!\/)/.test(cleanBare)) {
+        if (SPA_ROUTE_PATH_RE.test(cleanBare) || !/^\/[^/]+\/[^/]+/.test(cleanBare)) return null;
+        fsPath = cleanBare;
+        fileUri = `file://${encodePosixSegmentsToUriPath(cleanBare)}`;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+
+    if (!fileUri || !fsPath) return null;
+    return {
+      fileUri,
+      fsPath,
+      parentFileUri: computeParentFileUri(fileUri),
+      preferParentDir: Boolean(opts.preferParentDir)
+    };
+  }
+
+  function isDeletedStepContext(node) {
+    let cur = node;
+    for (let depth = 0; depth < 5 && cur && cur !== document.body; depth++, cur = cur.parentElement) {
+      if (
+        cur.matches &&
+        cur.matches(
+          '[data-testid="agent-response"], [data-testid="conversation-view"], [data-testid="user-input-step"], .prose, [data-markdown-root]'
+        )
+      ) {
+        break;
+      }
+      const txt = String(cur.textContent || '').trim();
+      if (txt && txt.length <= 240 && DELETED_STEP_PREFIX_RE.test(txt)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function extractFileTargetFromFiber(anchorEl) {
+    let domCur = anchorEl;
+    for (let up = 0; up < 5 && domCur && domCur !== document.body; up++, domCur = domCur.parentElement) {
+      let f = activeReactFiber(domCur);
+      if (!f) continue;
+      for (let depth = 0; depth < 14 && f; depth++, f = f.return) {
+        const mp = f.memoizedProps;
+        if (!mp || typeof mp !== 'object') continue;
+        const candidates = [
+          mp.fileUri,
+          mp.uri,
+          mp.absolutePathUri,
+          mp.absoluteUri,
+          mp.directoryUri,
+          mp.scopeItem && mp.scopeItem.scopeItem && mp.scopeItem.scopeItem.value && mp.scopeItem.scopeItem.value.absoluteUri
+        ];
+        for (const cand of candidates) {
+          const hit = normalizeSessionFileTarget(cand, { allowBarePath: false });
+          if (hit) return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolveSessionFileTargetFromNode(startEl) {
+    if (!startEl || !startEl.closest) return null;
+    /* Never hijack right-click inside diff/code viewer lines where data-file-uri marks code rows */
+    if (startEl.closest('.code-line, [data-diff-type], [data-line-start]')) return null;
+
+    /* 1. Direct IconPill / scope-mention / tool-step / skill / inline-undo [data-uri] */
+    const uriEl = startEl.closest('[data-uri]');
+    if (uriEl) {
+      const target = normalizeSessionFileTarget(uriEl.getAttribute('data-uri'), {
+        preferParentDir: isDeletedStepContext(uriEl)
+      });
+      if (target) return target;
+    }
+
+    /* 2. FileTitle rows (Files Changed card in turn & Review/Files side pane rows) */
+    const fileTitleEl = startEl.closest('[data-file-uri]');
+    if (fileTitleEl && !fileTitleEl.closest('.code-line, [data-diff-type], [data-line-start]')) {
+      const target = normalizeSessionFileTarget(fileTitleEl.getAttribute('data-file-uri'), {
+        preferParentDir: isDeletedStepContext(fileTitleEl)
+      });
+      if (target) return target;
+    }
+
+    /* 3. Anchor links with file:// or bare absolute paths inside chat responses */
+    const anchorEl = startEl.closest('a[href]');
+    if (anchorEl) {
+      const allowBare = Boolean(
+        anchorEl.closest('[data-testid="agent-response"], [data-markdown-root], .prose, [data-testid="conversation-view"]')
+      );
+      const target = normalizeSessionFileTarget(anchorEl.getAttribute('href'), { allowBarePath: allowBare });
+      if (target) return target;
+    }
+
+    /* 4. Compact single-file tool step rows (e.g., clicking "Edited" or "+5 -2" beside the file pill) */
+    if (
+      startEl.closest('[data-testid="agent-response"], [data-testid="conversation-view"], [data-testid="view-file-step"]') &&
+      !startEl.closest(
+        'button[data-testid="tool-group-collapsible"], button[data-testid="worked-for-collapsible"], [data-testid="thinking-collapsible-trigger"], .prose, [data-markdown-root], [data-testid="planner-response-text"], [data-testid="user-message-content"]'
+      )
+    ) {
+      let row = startEl;
+      for (let depth = 0; depth < 4 && row && row !== document.body; depth++, row = row.parentElement) {
+        if (
+          row.matches &&
+          row.matches(
+            '[data-testid="agent-response"], [data-testid="conversation-view"], [data-testid="user-input-step"], .prose, [data-markdown-root], p'
+          )
+        ) {
+          break;
+        }
+        const candidates = row.querySelectorAll('[data-uri], [data-file-uri]:not(.code-line)');
+        if (!candidates.length) continue;
+        const uniq = new Map();
+        for (const c of candidates) {
+          if (c.closest('.code-line, [data-diff-type], [data-line-start]')) continue;
+          const raw = c.getAttribute('data-uri') || c.getAttribute('data-file-uri');
+          const parsed = normalizeSessionFileTarget(raw, { preferParentDir: isDeletedStepContext(row) });
+          if (parsed) uniq.set(parsed.fileUri, parsed);
+          if (uniq.size > 1) break;
+        }
+        if (uniq.size === 1) return uniq.values().next().value;
+        if (uniq.size > 1) break;
+      }
+    }
+
+    /* 5. Artifact cards & local attachment chips resolved via React Fiber props */
+    const fiberCard =
+      startEl.closest('[data-testid="artifact-row"], [data-testid="input-attachment"], [data-testid="bubble-artifact-cards"] > *') ||
+      (startEl.closest('[data-testid="bubble-artifact-cards"]') ? startEl : null);
+    if (fiberCard) {
+      const target = extractFileTargetFromFiber(startEl);
+      if (target) return target;
+    }
+
+    return null;
+  }
+
+  function hasExistingRevealMenuItem(items) {
+    if (!Array.isArray(items)) return false;
+    for (const it of items) {
+      if (!it) continue;
+      if (typeof it.label === 'string' && EXISTING_REVEAL_LABEL_RE.test(it.label)) return true;
+      if (Array.isArray(it.items) && hasExistingRevealMenuItem(it.items)) return true;
+    }
+    return false;
+  }
+
+  function triggerRevealFileTarget(target) {
+    if (!target || !target.fileUri) return Promise.resolve(false);
+    if (
+      (window.sshRemote && window.sshRemote.kind === 'ssh') ||
+      /^Antigravity\s*\[SSH:/i.test(String(document.title || ''))
+    ) {
+      showProjectsFloatingNotice(
+        L('远程 SSH 窗口暂不支持在本地文件管理器中打开', 'Cannot reveal remote SSH files in local file manager'),
+        2400
+      );
+      return Promise.resolve(false);
+    }
+
+    const uriToReveal = target.preferParentDir && target.parentFileUri ? target.parentFileUri : target.fileUri;
+    const fallbackDaemon = () => {
+      if (typeof window.__agProjectCall !== 'function') return Promise.resolve(false);
+      let wsDir = '';
+      try {
+        const ws = typeof resolveActiveOverviewWorkspace === 'function' ? resolveActiveOverviewWorkspace(false) : null;
+        if (ws && ws.dirPath) wsDir = ws.dirPath;
+      } catch {}
+      return Promise.resolve(
+        window.__agProjectCall(
+          'revealFile',
+          {
+            targetPath: target.fsPath || target.fileUri,
+            dirPath: wsDir,
+            openFolder: Boolean(target.preferParentDir),
+            fallbackToParent: true
+          },
+          5000
+        )
+      )
+        .then((res) => {
+          if (res && res.ok) {
+            if (target.preferParentDir || res.openedParent) {
+              showProjectsFloatingNotice(
+                L('原文件已删除，已打开所在目录', 'File was deleted; opened parent folder'),
+                2000
+              );
+            }
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+    };
+
+    if (typeof window.electronNative?.revealInFilePicker === 'function') {
+      return Promise.resolve()
+        .then(() => window.electronNative.revealInFilePicker(uriToReveal))
+        .then(
+          () => {
+            if (target.preferParentDir) {
+              showProjectsFloatingNotice(
+                L('原文件已删除，已打开所在目录', 'File was deleted; opened parent folder'),
+                2000
+              );
+            }
+            return true;
+          },
+          () => fallbackDaemon()
+        );
+    }
+    return fallbackDaemon();
+  }
+
+  function copyFileTargetPath(target) {
+    if (!target || !target.fsPath) return Promise.resolve(false);
+    return copyConversationTextToClipboard(target.fsPath).then((copied) => {
+      if (copied) showProjectsFloatingNotice(L('已复制文件路径', 'File path copied'), 1800);
+      return copied;
+    });
+  }
+
+  let fileCtxMenuDocBound = false;
+  let fileCtxMenuOnClose = null;
+
+  function onFileCtxMenuDocDown(ev) {
+    const menu = document.getElementById('ag-file-context-menu');
+    if (menu && ev.target && menu.contains(ev.target)) return;
+    closeFileContextMenu();
+  }
+
+  function onFileCtxMenuDocKey(ev) {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeFileContextMenu();
+    }
+  }
+
+  function closeFileContextMenu() {
+    const menu = document.getElementById('ag-file-context-menu');
+    if (menu) menu.remove();
+    if (fileCtxMenuDocBound) {
+      document.removeEventListener('mousedown', onFileCtxMenuDocDown, true);
+      document.removeEventListener('keydown', onFileCtxMenuDocKey, true);
+      window.removeEventListener('resize', closeFileContextMenu);
+      window.removeEventListener('scroll', closeFileContextMenu, true);
+      fileCtxMenuDocBound = false;
+    }
+    if (typeof fileCtxMenuOnClose === 'function') {
+      const cb = fileCtxMenuOnClose;
+      fileCtxMenuOnClose = null;
+      try {
+        cb(false);
+      } catch {}
+    }
+  }
+
+  function openFileContextMenu(items, x, y, onOpenChange = null) {
+    closeFileContextMenu();
+    if (!Array.isArray(items) || !items.length || !document.body) return;
+    const menu = document.createElement('div');
+    menu.id = 'ag-file-context-menu';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-ag-i18n-ignore', '1');
+
+    const cbMap = new Map();
+    const parts = [];
+    items.forEach((it, idx) => {
+      if (!it) return;
+      if (it.type === 'separator') {
+        parts.push('<div class="ag-rm-sep"></div>');
+        return;
+      }
+      const id = it.id || `ag-fcm-${idx}`;
+      const handler = typeof it.onClick === 'function' ? it.onClick : typeof it.click === 'function' ? it.click : null;
+      if (handler) cbMap.set(id, handler);
+      const disabled = it.type === 'label' || Boolean(it.disabled) || it.enabled === false;
+      const iconHtml = typeof it.iconSvg === 'string' ? it.iconSvg : '';
+      const rawLbl = typeof it.label === 'string' ? it.label : '';
+      const displayLbl = FEAT.i18n && !it._skipI18n ? translateNativeMenuLabel(rawLbl) : rawLbl;
+      parts.push(
+        `<button type="button" class="ag-rm-item" data-ag-fcm-id="${escapeHtml(id)}"${disabled ? ' disabled' : ''}>${iconHtml}<span class="ag-rm-label">${escapeHtml(displayLbl)}</span></button>`
+      );
+    });
+    menu.innerHTML = parts.join('');
+    menu.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest && ev.target.closest('[data-ag-fcm-id]');
+      if (!btn || btn.disabled) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const id = btn.getAttribute('data-ag-fcm-id');
+      const fn = cbMap.get(id);
+      closeFileContextMenu();
+      if (typeof fn === 'function') {
+        try {
+          fn();
+        } catch {}
+      }
+    });
+    document.body.appendChild(menu);
+
+    const menuW = 214;
+    const menuH = Math.max(76, menu.offsetHeight || items.length * 32 + 12);
+    const vw = window.innerWidth || 1200;
+    const vh = window.innerHeight || 800;
+    const left = Math.min(Math.max(8, x), Math.max(8, vw - menuW - 8));
+    const top = y + menuH > vh - 8 ? Math.max(8, y - menuH) : Math.max(8, y);
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+
+    fileCtxMenuOnClose = typeof onOpenChange === 'function' ? onOpenChange : null;
+    if (fileCtxMenuOnClose) {
+      try {
+        fileCtxMenuOnClose(true);
+      } catch {}
+    }
+
+    document.addEventListener('mousedown', onFileCtxMenuDocDown, true);
+    document.addEventListener('keydown', onFileCtxMenuDocKey, true);
+    window.addEventListener('resize', closeFileContextMenu);
+    window.addEventListener('scroll', closeFileContextMenu, true);
+    fileCtxMenuDocBound = true;
+  }
+
   const onNativeContextMenuCapture = (e) => {
-    if (disposed || !FEAT.i18n || e.altKey) return;
-    if (typeof window.electronNative?.showContextMenu !== 'function') return;
+    if (disposed || (!FEAT.fileReveal && !FEAT.i18n) || e.altKey) return;
+    closeFileContextMenu();
     const t = e.target;
     const el = t && t.nodeType === 1 ? t : t && t.parentElement;
     if (!el || !el.closest) return;
     if (
       el.closest(
-        'input, textarea, [contenteditable="true"], .monaco-editor, .monaco-diff-editor, .xterm, #ag-recent-row-menu, #ag-project-action-menu, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
+        'input, textarea, [contenteditable="true"], [data-lexical-editor="true"], .monaco-editor, .monaco-diff-editor, .xterm, #ag-recent-row-menu, #ag-file-context-menu, #ag-project-action-menu, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
       )
     ) {
       return;
@@ -7809,13 +8237,84 @@
     if (el.closest('.prose, .markdown, [data-markdown-root], [data-testid="user-message-content"]')) {
       try {
         const sel = window.getSelection && window.getSelection();
-        if (sel && String(sel).trim()) return;
+        if (sel && sel.isCollapsed !== true && String(sel).trim()) return;
       } catch {}
     }
+
+    if (FEAT.fileReveal) {
+      const fileTarget = resolveSessionFileTargetFromNode(el);
+      if (fileTarget) {
+        const fileActions = [
+          {
+            id: 'ag-reveal-in-file-manager',
+            label: getRevealInFileManagerLabel(),
+            iconSvg: RECENT_FOLDER_SVG,
+            _skipI18n: true,
+            onClick: () => {
+              void triggerRevealFileTarget(fileTarget);
+            }
+          },
+          {
+            id: 'ag-copy-file-path',
+            label: L('复制路径', 'Copy Path'),
+            iconSvg: RECENT_COPY_SVG,
+            _skipI18n: true,
+            onClick: () => {
+              void copyFileTargetPath(fileTarget);
+            }
+          }
+        ];
+        const existingMenu = resolveNativeContextMenuFromTarget(el, e);
+        const combinedItems = existingMenu
+          ? hasExistingRevealMenuItem(existingMenu.items)
+            ? existingMenu.items
+            : [...fileActions, { type: 'separator' }, ...existingMenu.items]
+          : fileActions;
+
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+
+        if (typeof window.electronNative?.showContextMenu === 'function') {
+          const cbMap = new Map();
+          const payload = buildLocalizedNativeMenuPayload(combinedItems, cbMap, 'fcm', FEAT.i18n);
+          if (!payload.length) return;
+          try {
+            if (existingMenu && existingMenu.onOpenChange) existingMenu.onOpenChange(true);
+          } catch {}
+          try {
+            Promise.resolve(window.electronNative.showContextMenu(payload))
+              .then((chosenId) => {
+                if (chosenId && cbMap.has(chosenId)) {
+                  try {
+                    cbMap.get(chosenId)();
+                  } catch {}
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                try {
+                  if (existingMenu && existingMenu.onOpenChange) existingMenu.onOpenChange(false);
+                } catch {}
+              });
+          } catch {
+            try {
+              if (existingMenu && existingMenu.onOpenChange) existingMenu.onOpenChange(false);
+            } catch {}
+          }
+        } else {
+          openFileContextMenu(combinedItems, (e.clientX || 0) + 2, (e.clientY || 0) + 2, existingMenu && existingMenu.onOpenChange);
+        }
+        return;
+      }
+    }
+
+    if (!FEAT.i18n) return;
+    if (typeof window.electronNative?.showContextMenu !== 'function') return;
     const resolved = resolveNativeContextMenuFromTarget(el, e);
     if (!resolved) return;
     const cbMap = new Map();
-    const payload = buildLocalizedNativeMenuPayload(resolved.items, cbMap);
+    const payload = buildLocalizedNativeMenuPayload(resolved.items, cbMap, 'cmi', true);
     if (!payload.length) return;
     e.preventDefault();
     e.stopPropagation();
@@ -7933,6 +8432,14 @@
           'Long Code Folding & Sticky Header',
           '超过 40 行的代码块默认收起为预览并可一键展开，滚动时语言名与复制按钮保持吸顶',
           'Collapses code blocks over 40 lines into a preview with one-click expand, and pins the language label & copy button while scrolling'
+        ],
+        [
+          'claudeUxFileReveal',
+          'fileReveal',
+          '会话文件右键定位',
+          'Right-Click File Reveal',
+          '右键会话中的修改文件、步骤胶囊与文件链接，一键在 Finder / 文件管理器中定位并选中（按住 ⌥ 右键回退原生菜单）',
+          'Right-click modified files, step pills, and file links in chat to reveal and select them in Finder / File Explorer (hold Option for native menu)'
         ]
       ]
     },
@@ -8143,6 +8650,8 @@
       closeInlineEdit(false);
     } else if (featKey === 'codeFold' && !on) {
       teardownCodeBlocks();
+    } else if (featKey === 'fileReveal' && !on) {
+      closeFileContextMenu();
     } else if (featKey === 'overviewPanel') {
       if (!on) teardownOverviewPanel();
       else syncOverviewPanel(true);
@@ -15660,7 +16169,7 @@
   }
 
   const OWN_SEL =
-    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-proc-bar, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
+    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-proc-bar, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-file-context-menu, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
   const CLASS_WATCH_SEL =
     '[id="antigravity.agentSidePanelInputBox"], [data-testid="tool-group-collapsible"], [data-testid="worked-for-collapsible"], [data-testid="progress-updates-collapsible"], [data-testid="ephemeral-tool-status"]';
 
@@ -15871,6 +16380,7 @@
       sidebarStoreRef = null;
     }
     closeInlineEdit(false);
+    closeFileContextMenu();
     clearAllFolderBadges();
     removeRecentSection();
     clearSidebarHideNativeProjects();

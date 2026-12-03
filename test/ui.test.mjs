@@ -2019,3 +2019,265 @@ test('turnEndFold: toolbar copy button copies only final answer while folded and
   assert.equal(h.window.navigator.clipboard.writeText, origWriteText, 'dispose restores original clipboard.writeText');
   h.close();
 });
+
+test('fileReveal: macOS native context menu on edited step rows, inline pills, Files Changed card & Fiber artifact cards (EN & ZH)', { skip }, async () => {
+  const html = `
+    <div data-testid="conversation-view">
+      <div data-testid="agent-response">
+        <div class="step-row">
+          <span id="edited-prefix">Edited</span>
+          <span id="edited-pill" role="button" data-uri="file:///Users/dev/proj/src/app.ts#L12-L30">app.ts</span>
+          <span id="edited-diff">+5 -2</span>
+        </div>
+        <div data-testid="changed-files-card-file" data-file-uri="file:///Users/dev/proj/README.md">
+          <span data-testid="file-title-name">README.md</span>
+        </div>
+        <div class="prose">
+          <p>Updated <bdi class="context-scope-mention"><span id="md-pill" role="button" data-uri="file:///Users/dev/proj/notes.md#L3">notes.md</span></bdi> done.</p>
+        </div>
+        <div data-testid="bubble-artifact-cards">
+          <div id="art-card"><span id="art-title">Implementation Plan</span></div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  /* 1. English mode (i18n: false, default) on macOS */
+  const hEn = mount(html, { modules: { i18n: false, claudeUxFileReveal: true } });
+  Object.defineProperty(hEn.window.navigator, 'platform', { value: 'MacIntel', configurable: true });
+  const shownEn = [];
+  const revealedEn = [];
+  hEn.window.electronNative = {
+    showContextMenu: async (items) => {
+      shownEn.push(items);
+      return 'ag-reveal-in-file-manager';
+    },
+    revealInFilePicker: async (uri) => {
+      revealedEn.push(uri);
+    }
+  };
+  hEn.doc.getElementById('art-card').__reactFiber$test = {
+    memoizedProps: { uri: 'file:///Users/dev/.gemini/antigravity/brain/conv-1/plan.md' },
+    return: null
+  };
+
+  try {
+    /* Right-clicking "Edited" prefix next to pill resolves the single-file step row */
+    const ev1 = new hEn.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 50 });
+    hEn.doc.getElementById('edited-prefix').dispatchEvent(ev1);
+    await hEn.microtasks();
+    assert.equal(ev1.defaultPrevented, true, 'intercepts right-click on Edited prefix');
+    assert.equal(shownEn[0][0].label, 'Reveal in Finder');
+    assert.equal(shownEn[0][1].label, 'Copy Path');
+    assert.equal(revealedEn[0], 'file:///Users/dev/proj/src/app.ts', 'strips #L12-L30 fragment for revealInFilePicker');
+
+    /* Right-clicking Files Changed card row */
+    const ev2 = new hEn.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 90 });
+    hEn.doc.querySelector('[data-testid="file-title-name"]').dispatchEvent(ev2);
+    await hEn.microtasks();
+    assert.equal(ev2.defaultPrevented, true, 'intercepts right-click on changed-files-card-file');
+    assert.equal(revealedEn[1], 'file:///Users/dev/proj/README.md');
+
+    /* Right-clicking Artifact card resolved via React Fiber */
+    const ev3 = new hEn.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 120 });
+    hEn.doc.getElementById('art-title').dispatchEvent(ev3);
+    await hEn.microtasks();
+    assert.equal(ev3.defaultPrevented, true, 'intercepts right-click on Fiber artifact card');
+    assert.equal(revealedEn[2], 'file:///Users/dev/.gemini/antigravity/brain/conv-1/plan.md');
+  } finally {
+    hEn.cleanups.forEach((fn) => fn());
+    hEn.close();
+  }
+
+  /* 2. Chinese mode (i18n: true) on macOS */
+  const hZh = mount(html, { modules: { i18n: true, claudeUxFileReveal: true } });
+  Object.defineProperty(hZh.window.navigator, 'platform', { value: 'MacIntel', configurable: true });
+  const shownZh = [];
+  const revealedZh = [];
+  hZh.window.electronNative = {
+    showContextMenu: async (items) => {
+      shownZh.push(items);
+      return 'ag-reveal-in-file-manager';
+    },
+    revealInFilePicker: async (uri) => {
+      revealedZh.push(uri);
+    }
+  };
+  try {
+    const ev = new hZh.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 50 });
+    hZh.doc.getElementById('md-pill').dispatchEvent(ev);
+    await hZh.microtasks();
+    assert.equal(ev.defaultPrevented, true);
+    assert.equal(shownZh[0][0].label, '在 Finder 中打开');
+    assert.equal(shownZh[0][1].label, '复制路径');
+    assert.equal(revealedZh[0], 'file:///Users/dev/proj/notes.md');
+  } finally {
+    hZh.cleanups.forEach((fn) => fn());
+    hZh.close();
+  }
+});
+
+test('fileReveal: Windows %3A drive URI & WSL UNC URI labels, clean reveal URI, and Copy Path', { skip }, async () => {
+  const html = `
+    <div data-testid="conversation-view">
+      <div data-testid="agent-response">
+        <span id="win-pill" role="button" data-uri="file:///c%3A/Users/dev/my%20app/index.ts#L8">index.ts</span>
+        <span id="wsl-pill" role="button" data-uri="file://wsl.localhost/Ubuntu/home/dev/main.rs#L1">main.rs</span>
+      </div>
+    </div>
+  `;
+
+  for (const [isZh, expectedRevealLabel] of [
+    [false, 'Show in File Explorer'],
+    [true, '在文件管理器中打开']
+  ]) {
+    const h = mount(html, { modules: { i18n: isZh, claudeUxFileReveal: true } });
+    Object.defineProperty(h.window.navigator, 'platform', { value: 'Win32', configurable: true });
+    const copied = [];
+    Object.defineProperty(h.window.navigator, 'clipboard', {
+      value: { writeText: async (txt) => copied.push(txt) },
+      configurable: true
+    });
+    const shown = [];
+    const revealed = [];
+    let choice = 'ag-reveal-in-file-manager';
+    h.window.electronNative = {
+      showContextMenu: async (items) => {
+        shown.push(items);
+        return choice;
+      },
+      revealInFilePicker: async (uri) => {
+        revealed.push(uri);
+      }
+    };
+
+    try {
+      h.doc.getElementById('win-pill').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      await h.microtasks();
+      assert.equal(shown[0][0].label, expectedRevealLabel);
+      assert.equal(revealed[0], 'file:///C:/Users/dev/my%20app/index.ts');
+
+      choice = 'ag-copy-file-path';
+      h.doc.getElementById('win-pill').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      await h.microtasks();
+      assert.equal(copied[0], 'C:\\Users\\dev\\my app\\index.ts');
+
+      choice = 'ag-reveal-in-file-manager';
+      h.doc.getElementById('wsl-pill').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      await h.microtasks();
+      assert.equal(revealed[1], 'file://wsl.localhost/Ubuntu/home/dev/main.rs');
+
+      choice = 'ag-copy-file-path';
+      h.doc.getElementById('wsl-pill').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      await h.microtasks();
+      assert.equal(copied[1], '\\\\wsl.localhost\\Ubuntu\\home\\dev\\main.rs');
+    } finally {
+      h.cleanups.forEach((fn) => fn());
+      h.close();
+    }
+  }
+});
+
+test('fileReveal: Deleted step parent fallback, DOM fallback menu, daemon RPC fallback & negative safety guards', { skip }, async () => {
+  const html = `
+    <aside class="bg-sidebar">
+      <a id="spa-link" href="/c/12345678-aaaa-bbbb">Chat Link</a>
+    </aside>
+    <div data-testid="conversation-view">
+      <div data-testid="agent-response">
+        <div class="del-row">
+          <span>Deleted</span>
+          <span id="del-pill" role="button" data-uri="file:///Users/dev/proj/src/old.ts">old.ts</span>
+        </div>
+        <div class="prose">
+          <p id="prose-p">See <span id="ext-pill" role="button" data-uri="https://example.com">Web</span> and <span id="cmd-pill" role="button" data-uri="slashCommand:compact">/compact</span> and <span id="ok-pill" role="button" data-uri="file:///Users/dev/proj/src/ok.ts">ok.ts</span></p>
+        </div>
+      </div>
+      <div class="code-line" data-file-uri="file:///Users/dev/proj/src/app.ts" data-diff-type="1" data-line-start="10">
+        <span id="diff-code-span">const x = 1;</span>
+      </div>
+    </div>
+  `;
+
+  /* 1. Fallback DOM menu + daemon RPC fallback when electronNative is absent */
+  const h = mount(html, { modules: { i18n: true, claudeUxFileReveal: true } });
+  Object.defineProperty(h.window.navigator, 'platform', { value: 'MacIntel', configurable: true });
+  const rpcCalls = [];
+  h.window.__agProjectCall = async (action, payload) => {
+    rpcCalls.push({ action, payload });
+    return { ok: true, openedParent: true };
+  };
+
+  try {
+    const ev = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 140 });
+    h.doc.getElementById('del-pill').dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, true, 'opens fallback DOM menu when electronNative.showContextMenu is absent');
+    const menu = h.doc.getElementById('ag-file-context-menu');
+    assert.ok(menu, '#ag-file-context-menu mounted');
+    const btns = menu.querySelectorAll('button.ag-rm-item');
+    assert.equal(btns.length, 2);
+    assert.equal(btns[0].textContent.trim(), '在 Finder 中打开');
+    assert.equal(btns[1].textContent.trim(), '复制路径');
+
+    /* Escape closes fallback menu */
+    h.doc.dispatchEvent(new h.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(h.doc.getElementById('ag-file-context-menu'), null, 'Escape dismisses fallback menu');
+
+    /* Reopen and click Reveal -> calls daemon revealFile with openFolder + fallbackToParent for Deleted step */
+    h.doc.getElementById('del-pill').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 140 }));
+    h.doc.querySelector('#ag-file-context-menu [data-ag-fcm-id="ag-reveal-in-file-manager"]').click();
+    await h.microtasks();
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0].action, 'revealFile');
+    assert.equal(rpcCalls[0].payload.targetPath, '/Users/dev/proj/src/old.ts');
+    assert.equal(rpcCalls[0].payload.openFolder, true);
+    assert.equal(rpcCalls[0].payload.fallbackToParent, true);
+
+    /* When electronNative.revealInFilePicker IS present on Deleted step, reveals parent folder URI */
+    const nativeRevealed = [];
+    h.window.electronNative = { revealInFilePicker: async (u) => nativeRevealed.push(u) };
+    h.doc.getElementById('del-pill').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    h.doc.querySelector('#ag-file-context-menu [data-ag-fcm-id="ag-reveal-in-file-manager"]').click();
+    await h.microtasks();
+    assert.equal(nativeRevealed[0], 'file:///Users/dev/proj/src', 'Deleted step reveals parent folder URI');
+
+    /* Negative guards: diff code line, external URL, slashCommand, SPA link, altKey, non-empty selection, dispose */
+    for (const id of ['diff-code-span', 'ext-pill', 'cmd-pill', 'spa-link']) {
+      const negEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      h.doc.getElementById(id).dispatchEvent(negEv);
+      assert.equal(negEv.defaultPrevented, false, `must not intercept #${id}`);
+    }
+    const altEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, altKey: true });
+    h.doc.getElementById('ok-pill').dispatchEvent(altEv);
+    assert.equal(altEv.defaultPrevented, false, 'Option/Alt + right-click passes through');
+
+    const origGetSel = h.window.getSelection;
+    h.window.getSelection = () => ({ isCollapsed: false, toString: () => 'selected text' });
+    const selEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    h.doc.getElementById('ok-pill').dispatchEvent(selEv);
+    assert.equal(selEv.defaultPrevented, false, 'non-collapsed selection preserves Copy menu');
+    h.window.getSelection = origGetSel;
+
+    /* Dispose detaches listener and cleans menu */
+    h.doc.getElementById('ok-pill').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    assert.ok(h.doc.getElementById('ag-file-context-menu'));
+    h.cleanups.forEach((fn) => fn());
+    assert.equal(h.doc.getElementById('ag-file-context-menu'), null, 'dispose removes fallback menu');
+    const afterEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    h.doc.getElementById('ok-pill').dispatchEvent(afterEv);
+    assert.equal(afterEv.defaultPrevented, false, 'dispose detaches contextmenu listener');
+  } finally {
+    h.close();
+  }
+
+  /* 2. Feature switch claudeUxFileReveal: false passes through untouched */
+  const hOff = mount(html, { modules: { i18n: false, claudeUxFileReveal: false } });
+  try {
+    const offEv = new hOff.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    hOff.doc.getElementById('ok-pill').dispatchEvent(offEv);
+    assert.equal(offEv.defaultPrevented, false, 'disabled claudeUxFileReveal does not intercept');
+  } finally {
+    hOff.cleanups.forEach((fn) => fn());
+    hOff.close();
+  }
+});
