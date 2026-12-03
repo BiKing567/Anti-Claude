@@ -91,6 +91,7 @@ const ALLOWED_UI_MODULE_KEYS = new Set([
   'claudeUxContextRing',
   'claudeUxModelMenu',
   'claudeUxInlineUndo',
+  'claudeUxLongPasteAttach',
   'claudeUxFolderStatus',
   'claudeUxRecentSection',
   'claudeUxProjects',
@@ -100,6 +101,14 @@ const ALLOWED_UI_MODULE_KEYS = new Set([
   'claudeUxOverviewPanel'
 ]);
 const VALID_CJK_SCALES = new Set(['94.5', '95', '100']);
+const LONG_PASTE_MIN_CHARS = 1000;
+const LONG_PASTE_MAX_CHARS = 8000;
+function normalizeLongPasteThreshold(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(LONG_PASTE_MAX_CHARS, Math.max(LONG_PASTE_MIN_CHARS, Math.round(n)));
+}
 const INLINE_TEXT_EXTS = new Set([
   '.md', '.markdown', '.txt', '.json', '.yaml', '.yml', '.toml', '.csv', '.tsv', '.xml',
   '.html', '.htm', '.css', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.go',
@@ -958,6 +967,7 @@ function sanitizeUiPrefs(raw) {
   }
   const rawScale = String(raw.cjkFontScale ?? '').trim().replace(/%$/, '');
   const cjkFontScale = VALID_CJK_SCALES.has(rawScale) ? rawScale : null;
+  const longPasteThreshold = normalizeLongPasteThreshold(raw.longPasteThreshold);
   const uiState = {};
   if (raw.uiState && typeof raw.uiState === 'object' && !Array.isArray(raw.uiState)) {
     if (typeof raw.uiState.recentCollapsed === 'boolean') {
@@ -968,7 +978,7 @@ function sanitizeUiPrefs(raw) {
     }
   }
   const updatedAt = Number(raw.updatedAt) > 0 ? Math.floor(Number(raw.updatedAt)) : 0;
-  return { modules, cjkFontScale, uiState, updatedAt };
+  return { modules, cjkFontScale, longPasteThreshold, uiState, updatedAt };
 }
 
 function resolveEffectiveUserConfig(userConfigFile, rawCfg) {
@@ -1007,6 +1017,9 @@ function resolveEffectiveUserConfig(userConfigFile, rawCfg) {
   if (prefs.cjkFontScale && (!manualConfigNewer || !baseObj.cjkFontScale)) {
     out.cjkFontScale = prefs.cjkFontScale;
   }
+  if (prefs.longPasteThreshold !== null && (!manualConfigNewer || baseObj.longPasteThreshold == null)) {
+    out.longPasteThreshold = prefs.longPasteThreshold;
+  }
   return out;
 }
 
@@ -1014,16 +1027,20 @@ export function saveUiPrefs(payload) {
   const cur = sanitizeUiPrefs(readJsonOrFallback(UI_PREFS_FILE, null)) || {
     modules: {},
     cjkFontScale: null,
+    longPasteThreshold: null,
     uiState: {},
     updatedAt: 0
   };
   const incoming = sanitizeUiPrefs(payload) || {
     modules: {},
     cjkFontScale: null,
+    longPasteThreshold: null,
     uiState: {},
     updatedAt: 0
   };
   const updatedAt = Math.max(Date.now(), cur.updatedAt + 1, incoming.updatedAt);
+  const nextLongPasteThreshold =
+    incoming.longPasteThreshold !== null ? incoming.longPasteThreshold : cur.longPasteThreshold;
   const next = {
     schema: 1,
     updatedAt,
@@ -1031,6 +1048,7 @@ export function saveUiPrefs(payload) {
     ...(incoming.cjkFontScale || cur.cjkFontScale
       ? { cjkFontScale: incoming.cjkFontScale || cur.cjkFontScale }
       : {}),
+    ...(nextLongPasteThreshold !== null ? { longPasteThreshold: nextLongPasteThreshold } : {}),
     uiState: Object.assign({}, cur.uiState, incoming.uiState)
   };
   fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -1040,6 +1058,7 @@ export function saveUiPrefs(payload) {
     updatedAt,
     modules: next.modules,
     cjkFontScale: next.cjkFontScale || null,
+    longPasteThreshold: next.longPasteThreshold ?? null,
     uiState: next.uiState
   };
 }

@@ -24,7 +24,7 @@ const SRC = fs
     'window.__t = { scheduleSync, syncStepStream, dispose, parseAndSlimMetricsPayload, cacheTierForRate, detectCompactStatus, triggerConversationCompact }; })();'
   );
 
-function mount(html, { modules = {}, dict = null } = {}) {
+function mount(html, { modules = {}, dict = null, config = null } = {}) {
   const dom = new JSDOM(`<!doctype html><body>${html}</body>`, {
     runScripts: 'outside-only',
     url: 'http://127.0.0.1/c/abcd-1234',
@@ -40,7 +40,12 @@ function mount(html, { modules = {}, dict = null } = {}) {
   };
   window.cancelAnimationFrame = (id) => queue.delete(id);
   const cleanups = [];
-  window.ctx = { modules, dict: dict || undefined, onCleanup: (fn) => cleanups.push(fn) };
+  window.ctx = {
+    ...(config ? { config } : {}),
+    modules,
+    dict: dict || undefined,
+    onCleanup: (fn) => cleanups.push(fn)
+  };
   window.eval(SRC);
   const flushFrames = () => {
     for (let i = 0; i < 10 && queue.size; i++) {
@@ -2018,4 +2023,308 @@ test('turnEndFold: toolbar copy button copies only final answer while folded and
   h.cleanups.forEach((fn) => fn());
   assert.equal(h.window.navigator.clipboard.writeText, origWriteText, 'dispose restores original clipboard.writeText');
   h.close();
+});
+
+test('longPasteAttach: default OFF, progressive Settings slider updates threshold (1,000–8,000), and CSS hides [hidden] subrow', { skip }, () => {
+  const customCssSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
+  assert.match(
+    customCssSrc,
+    /\.ag-cux-settings-row\[hidden\]\s*\{\s*display:\s*none\s*!important;/,
+    'custom.css declares .ag-cux-settings-row[hidden] { display: none !important; } to override display: flex !important'
+  );
+
+  const settingsHtml = `
+    <div data-testid="settings-dialog">
+      <div data-testid="settings-sidebar">
+        <button data-testid="settings-nav-item-Appearance">Appearance</button>
+      </div>
+      <div data-testid="settings-content"><div>Panel</div></div>
+    </div>
+  `;
+  const h = mount(settingsHtml, { modules: { i18n: true } });
+  const rpcCalls = [];
+  h.window.__agProjectCall = async (action, payload) => {
+    rpcCalls.push({ action, payload });
+    return { ok: true };
+  };
+
+  try {
+    const navBtn = h.doc.getElementById('ag-claude-ux-settings-nav')?.querySelector('button');
+    assert.ok(navBtn, 'UI Enhancements nav mounted');
+    navBtn.click();
+
+    const panel = h.doc.getElementById('ag-claude-ux-settings-panel');
+    const sw = panel.querySelector('[data-ag-cux-switch="claudeUxLongPasteAttach"]');
+    const subRow = panel.querySelector('[data-ag-cux-paste-threshold-row]');
+    const range = panel.querySelector('[data-ag-cux-paste-range]');
+    const valBadge = panel.querySelector('[data-ag-cux-paste-val]');
+
+    assert.ok(sw && subRow && range && valBadge, 'switch, progressive subrow, range slider, and badge rendered');
+    assert.equal(sw.getAttribute('aria-checked'), 'false', 'defaults to OFF');
+    assert.equal(subRow.hidden, true, 'threshold subrow hidden while switch is OFF');
+    assert.equal(range.value, '2000', 'default threshold is 2000');
+    assert.equal(valBadge.textContent.trim(), '2,000 字符');
+
+    /* Toggle ON reveals threshold slider and persists module */
+    sw.click();
+    assert.equal(sw.getAttribute('aria-checked'), 'true');
+    assert.equal(subRow.hidden, false, 'threshold subrow expands when enabled');
+    const lastEnableCall = rpcCalls[rpcCalls.length - 1];
+    assert.equal(lastEnableCall.action, 'saveUiPrefs');
+    assert.equal(lastEnableCall.payload.modules.claudeUxLongPasteAttach, true);
+    assert.equal(lastEnableCall.payload.longPasteThreshold, 2000);
+
+    /* Drag slider to 4500 updates live badge on input and persists on change */
+    range.value = '4500';
+    range.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    assert.equal(valBadge.textContent.trim(), '4,500 字符');
+    range.dispatchEvent(new h.window.Event('change', { bubbles: true }));
+    const lastSliderCall = rpcCalls[rpcCalls.length - 1];
+    assert.equal(lastSliderCall.action, 'saveUiPrefs');
+    assert.equal(lastSliderCall.payload.longPasteThreshold, 4500);
+
+    /* Toggle OFF collapses threshold subrow again */
+    sw.click();
+    assert.equal(sw.getAttribute('aria-checked'), 'false');
+    assert.equal(subRow.hidden, true, 'threshold subrow collapses when disabled');
+  } finally {
+    h.cleanups.forEach((fn) => fn());
+    h.close();
+  }
+});
+
+test('longPasteAttach: semantic .txt naming, dedup, Paste Inline undo pill (preserves draft), and clean disposal', { skip }, async () => {
+  const html = `
+    <div data-testid="conversation-view" data-cascade-id="conv-1">
+      <div id="antigravity.agentSidePanelInputBox" data-testid="agent-input-box">
+        <div id="lex-root" contenteditable="true">Existing draft: </div>
+        <button type="button" data-testid="send-button">Send</button>
+      </div>
+    </div>
+  `;
+  const h = mount(html, {
+    modules: { i18n: true, claudeUxLongPasteAttach: true },
+    config: { longPasteThreshold: 1000 }
+  });
+
+  let attachments = [];
+  const attachedFiles = [];
+  const inputBoxEl = h.doc.getElementById('antigravity.agentSidePanelInputBox');
+  const lexRoot = h.doc.getElementById('lex-root');
+  const mockRef = {
+    current: {
+      attachFiles: async (files) => {
+        for (const f of files) {
+          attachedFiles.push(f);
+          attachments.push({
+            mimeType: f.type,
+            description: f.name,
+            uri: `file:///brain/conv-1/.user_uploaded/${f.name}`
+          });
+        }
+      },
+      getMediaAttachments: () => attachments.slice(),
+      setMediaAttachments: (next) => {
+        attachments = Array.isArray(next) ? next.slice() : [];
+      }
+    }
+  };
+  inputBoxEl.__reactFiber$test = {
+    memoizedProps: { value: { inputBoxRef: mockRef } },
+    return: null
+  };
+
+  const dispatchPaste = (target, text, opts = {}) => {
+    const ev = new h.window.Event('paste', { bubbles: true, cancelable: true });
+    if (opts.altKey) Object.defineProperty(ev, 'altKey', { value: true });
+    Object.defineProperty(ev, 'clipboardData', {
+      value: {
+        files: opts.files || [],
+        items: opts.items || [],
+        getData: (type) => (type === 'text/plain' ? text : '')
+      }
+    });
+    target.dispatchEvent(ev);
+    return ev;
+  };
+
+  try {
+    /* 1. Error stack trace -> error-log-1.txt */
+    const errLog = `TypeError: Cannot read properties of undefined\n    at foo (app.js:10:5)\n    at bar (app.js:22:3)\n${'x'.repeat(1000)}`;
+    const ev1 = dispatchPaste(lexRoot, errLog);
+    await h.microtasks();
+    assert.equal(ev1.defaultPrevented, true);
+    assert.equal(attachedFiles.length, 1);
+    assert.equal(attachedFiles[0].name, 'error-log-1.txt');
+    assert.equal(attachedFiles[0].type, 'text/plain');
+
+    /* Verify undo pill appears and clicking "展开为正文" removes ONLY that attachment & preserves existing draft */
+    const pill = h.doc.getElementById('ag-paste-attach-pill');
+    assert.ok(pill, 'ephemeral undo pill shown');
+    assert.match(pill.textContent, /error-log-1\.txt/);
+    const inlineBtn = pill.querySelector('[data-ag-paste-inline="1"]');
+    assert.ok(inlineBtn, 'Paste inline button present');
+    inlineBtn.click();
+    assert.equal(h.doc.getElementById('ag-paste-attach-pill'), null, 'pill dismissed after clicking Paste inline');
+    assert.equal(attachments.length, 0, 'attachment removed via setMediaAttachments');
+    assert.ok(lexRoot.textContent.startsWith('Existing draft: '), 'preserves pre-existing draft text');
+    assert.ok(lexRoot.textContent.includes('TypeError: Cannot read properties of undefined'), 'restores pasted text inline');
+
+    /* 2. Git diff -> git-diff-1.txt */
+    const diffText = `diff --git a/foo.js b/foo.js\n--- a/foo.js\n+++ b/foo.js\n@@ -1,2 +1,2 @@\n+${'a'.repeat(1020)}`;
+    dispatchPaste(lexRoot, diffText);
+    await h.microtasks();
+    assert.equal(attachedFiles[1].name, 'git-diff-1.txt');
+
+    /* 3. JSON data -> json-data-1.txt */
+    const jsonText = JSON.stringify({ payload: 'j'.repeat(1050), ok: true }, null, 2);
+    dispatchPaste(lexRoot, jsonText);
+    await h.microtasks();
+    assert.equal(attachedFiles[2].name, 'json-data-1.txt');
+
+    /* 4. General code snippet -> snippet-1.txt, then dedup -> snippet-2.txt */
+    const codeText = `export function demo() {\n  return "${'k'.repeat(1020)}";\n}`;
+    dispatchPaste(lexRoot, codeText);
+    await h.microtasks();
+    assert.equal(attachedFiles[3].name, 'snippet-1.txt');
+
+    dispatchPaste(lexRoot, codeText);
+    await h.microtasks();
+    assert.equal(attachedFiles[4].name, 'snippet-2.txt', 'deduplicates colliding semantic filename');
+
+    /* 5. Dispose removes capture paste listener and active undo pill */
+    assert.ok(h.doc.getElementById('ag-paste-attach-pill'), 'pill active before dispose');
+    h.cleanups.forEach((fn) => fn());
+    assert.equal(h.doc.getElementById('ag-paste-attach-pill'), null, 'dispose removes active undo pill');
+    attachments = [];
+    const evAfterDispose = dispatchPaste(lexRoot, codeText);
+    assert.equal(evAfterDispose.defaultPrevented, false, 'disposed listener no longer intercepts paste');
+  } finally {
+    h.close();
+  }
+});
+
+test('longPasteAttach: full auto-fallback matrix (disabled, below threshold, altKey, files, >1MB, >=5 attachments, MIME blocked, SSH, excluded editors, silent/reject recovery)', { skip }, async () => {
+  const html = `
+    <div class="monaco-editor"><div id="monaco-ed" contenteditable="true"></div></div>
+    <div class="xterm"><div id="xterm-ed" contenteditable="true"></div></div>
+    <div id="antigravity.agentSidePanelInputBox" data-testid="agent-input-box">
+      <div id="lex-root" contenteditable="true">Draft: </div>
+      <button type="button" data-testid="model-selector-trigger">Model</button>
+    </div>
+  `;
+  const h = mount(html, {
+    modules: { claudeUxLongPasteAttach: true },
+    config: { longPasteThreshold: 1000 }
+  });
+
+  let attachments = [];
+  let attachBehavior = 'ok';
+  const inputBoxEl = h.doc.getElementById('antigravity.agentSidePanelInputBox');
+  const lexRoot = h.doc.getElementById('lex-root');
+  const triggerBtn = h.doc.querySelector('button[data-testid="model-selector-trigger"]');
+  const mockRef = {
+    current: {
+      supportedMimeTypes: { 'text/plain': true },
+      attachFiles: async (files) => {
+        if (attachBehavior === 'reject') throw new Error('disk_full');
+        if (attachBehavior === 'silent_noop') return;
+        for (const f of files) {
+          attachments.push({ description: f.name, mimeType: f.type });
+        }
+      },
+      getMediaAttachments: () => attachments.slice(),
+      setMediaAttachments: (next) => {
+        attachments = next.slice();
+      }
+    }
+  };
+  inputBoxEl.__reactFiber$test = { memoizedProps: { value: { inputBoxRef: mockRef } }, return: null };
+  triggerBtn.__reactFiber$test = {
+    memoizedProps: { value: { selectedModel: { supportedMimeTypes: { 'text/plain': true } } } },
+    return: null
+  };
+
+  const firePaste = (target, text, opts = {}) => {
+    const ev = new h.window.Event('paste', { bubbles: true, cancelable: true });
+    if (opts.altKey) Object.defineProperty(ev, 'altKey', { value: true });
+    Object.defineProperty(ev, 'clipboardData', {
+      value: {
+        files: opts.files || [],
+        items: opts.items || [],
+        getData: (type) => (type === 'text/plain' ? text : '')
+      }
+    });
+    target.dispatchEvent(ev);
+    return ev;
+  };
+
+  const longStr = 'a'.repeat(1000);
+  try {
+    /* 1. Below threshold (999 chars) -> native fallback */
+    assert.equal(firePaste(lexRoot, 'a'.repeat(999)).defaultPrevented, false, '< threshold passes through');
+
+    /* 2. Option/Alt held -> native fallback */
+    assert.equal(firePaste(lexRoot, longStr, { altKey: true }).defaultPrevented, false, 'altKey bypasses conversion');
+
+    /* 3. Clipboard contains image/file -> native fallback */
+    const fakeImg = new h.window.File(['x'], 'shot.png', { type: 'image/png' });
+    assert.equal(
+      firePaste(lexRoot, longStr, { files: [fakeImg], items: [{ kind: 'file', type: 'image/png' }] }).defaultPrevented,
+      false,
+      'file clipboard yields to native handler'
+    );
+
+    /* 4. Excluded editors (Monaco / xterm) -> native fallback */
+    assert.equal(firePaste(h.doc.getElementById('monaco-ed'), longStr).defaultPrevented, false, 'ignores Monaco editor');
+    assert.equal(firePaste(h.doc.getElementById('xterm-ed'), longStr).defaultPrevented, false, 'ignores xterm');
+
+    /* 5. > 1 MB UTF-8 payload -> native fallback */
+    assert.equal(firePaste(lexRoot, 'z'.repeat(1024 * 1024 + 1)).defaultPrevented, false, '> 1 MB falls back natively');
+
+    /* 6. >= 5 existing attachments -> native fallback */
+    attachments = Array.from({ length: 5 }, (_, i) => ({ description: `f-${i}.txt` }));
+    assert.equal(firePaste(lexRoot, longStr).defaultPrevented, false, '5 existing attachments falls back natively');
+    attachments = [];
+
+    /* 7. Composer or model supportedMimeTypes rejects text/plain -> native fallback */
+    mockRef.current.supportedMimeTypes = { 'text/plain': false };
+    assert.equal(firePaste(lexRoot, longStr).defaultPrevented, false, 'composer MIME disallow falls back natively');
+    mockRef.current.supportedMimeTypes = { 'text/plain': true };
+
+    triggerBtn.__reactFiber$test.memoizedProps.value.selectedModel.supportedMimeTypes = new Map([['text/plain', false]]);
+    assert.equal(firePaste(lexRoot, longStr).defaultPrevented, false, 'model MIME disallow falls back natively');
+    triggerBtn.__reactFiber$test.memoizedProps.value.selectedModel.supportedMimeTypes = new Map([['text/plain', true]]);
+
+    /* 8. SSH remote window -> native fallback */
+    h.doc.title = 'Antigravity [SSH: prod-box]';
+    assert.equal(firePaste(lexRoot, longStr).defaultPrevented, false, 'SSH remote window falls back natively');
+    h.doc.title = 'Antigravity';
+
+    /* 9. Async attachFiles rejection -> lossless text recovery preserving existing draft */
+    attachBehavior = 'reject';
+    lexRoot.textContent = 'Keep: ';
+    const evRej = firePaste(lexRoot, `ERR_${'b'.repeat(1000)}`);
+    assert.equal(evRej.defaultPrevented, true);
+    await h.microtasks();
+    assert.equal(lexRoot.textContent, `Keep: ERR_${'b'.repeat(1000)}`, 'async rejection restores text losslessly');
+
+    /* 10. Silent no-op resolution (attachment count unchanged) -> lossless text recovery */
+    attachBehavior = 'silent_noop';
+    lexRoot.textContent = 'Silent: ';
+    const rEnd = h.doc.createRange();
+    rEnd.selectNodeContents(lexRoot);
+    rEnd.collapse(false);
+    const sel = h.window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(rEnd);
+    const evNoop = firePaste(lexRoot, `NOOP_${'c'.repeat(1000)}`);
+    assert.equal(evNoop.defaultPrevented, true);
+    await h.microtasks();
+    assert.equal(lexRoot.textContent, `Silent: NOOP_${'c'.repeat(1000)}`, 'silent no-op restores text losslessly');
+    assert.equal(h.doc.getElementById('ag-paste-attach-pill'), null, 'no undo pill on silent failure');
+  } finally {
+    h.cleanups.forEach((fn) => fn());
+    h.close();
+  }
 });

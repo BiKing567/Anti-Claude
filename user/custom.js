@@ -20,9 +20,21 @@
   const cfgUiPrefsTs = Number(CFG_ROOT.uiPrefsUpdatedAt) > 0 ? Number(CFG_ROOT.uiPrefsUpdatedAt) : 0;
   const MODULE_STORAGE_KEY = 'ag_claude_ux_modules_v1';
   const VALID_CJK_SCALES = ['94.5', '95', '100'];
+  const LONG_PASTE_MIN_CHARS = 1000;
+  const LONG_PASTE_MAX_CHARS = 8000;
+  const LONG_PASTE_DEFAULT_CHARS = 2000;
+  const LONG_PASTE_STEP_CHARS = 500;
+  const LONG_PASTE_MAX_BYTES = 1024 * 1024;
+  const LONG_PASTE_MAX_ATTACHMENTS = 5;
   function normalizeCjkScale(v) {
     const s = String(v == null ? '' : v).trim().replace(/%$/, '');
     return VALID_CJK_SCALES.includes(s) ? s : null;
+  }
+  function normalizeLongPasteThreshold(v) {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return Math.min(LONG_PASTE_MAX_CHARS, Math.max(LONG_PASTE_MIN_CHARS, Math.round(n)));
   }
   function loadLocalModuleOverrides() {
     try {
@@ -56,6 +68,10 @@
     normalizeCjkScale(localModOverrides.cjkFontScale) ||
     normalizeCjkScale(CFG_ROOT.cjkFontScale) ||
     '95';
+  let currentLongPasteThreshold =
+    normalizeLongPasteThreshold(localModOverrides.longPasteThreshold) ??
+    normalizeLongPasteThreshold(CFG_ROOT.longPasteThreshold) ??
+    LONG_PASTE_DEFAULT_CHARS;
   function effectiveModBool(key, defaultVal = true) {
     if (Object.prototype.hasOwnProperty.call(localModOverrides, key)) {
       return Boolean(localModOverrides[key]);
@@ -74,6 +90,7 @@
     contextRing: effectiveModBool('claudeUxContextRing', true),
     modelMenu: effectiveModBool('claudeUxModelMenu', true),
     inlineUndo: effectiveModBool('claudeUxInlineUndo', true),
+    longPasteAttach: effectiveModBool('claudeUxLongPasteAttach', false),
     folderStatus: effectiveModBool('claudeUxFolderStatus', true),
     recentSection: effectiveModBool('claudeUxRecentSection', false),
     projects: effectiveModBool('claudeUxProjects', true),
@@ -7847,6 +7864,580 @@
   document.addEventListener('contextmenu', onNativeContextMenuCapture, true);
 
   /* ==========================================================================
+   * 8b. Fold Long Pastes as Session-Private `.txt` Snippets (`claudeUxLongPasteAttach`)
+   *     - Opt-in (default false), configurable threshold 1,000–8,000 chars.
+   *     - Delegates `File(text/plain)` to Antigravity native `inputBoxRef.attachFiles`
+   *       so files live only in the session-private `.user_uploaded/` sandbox (never
+   *       touching the user's workspace/Git).
+   *     - Covers both native Lexical composers & Anti-Claude Project Workbench composer,
+   *       with semantic O(1) naming, strict pre-flight fallbacks, lossless async
+   *       recovery, Option/Alt bypass, and an ephemeral "Paste inline" undo pill.
+   * ========================================================================== */
+  const LONG_PASTE_EXCLUDED_SEL =
+    '.monaco-editor, .monaco-diff-editor, .xterm, .ag-claude-editing-bubble, #ag-claude-ux-settings-panel, input, textarea';
+  const LONG_PASTE_NATIVE_ROOT_SEL =
+    '[id="antigravity.agentSidePanelInputBox"], [data-testid="agent-input-box"]';
+  const SVG_PASTE_SNIPPET_ICON =
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 1.75H4.25A1.25 1.25 0 0 0 3 3v10a1.25 1.25 0 0 0 1.25 1.25h7.5A1.25 1.25 0 0 0 13 13V5.25L9.5 1.75Z"/><path d="M9.25 1.75V5.5H13"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>';
+
+  function formatPasteThresholdBadge(n) {
+    const numStr = Number(n).toLocaleString('en-US');
+    return L(`${numStr} 字符`, `${numStr} chars`);
+  }
+
+  function formatPasteSnippetMeta(lineCount, charCount) {
+    if (lineCount > 1) {
+      return L(`${Number(lineCount).toLocaleString('en-US')} 行`, `${Number(lineCount).toLocaleString('en-US')} lines`);
+    }
+    const chars = Number(charCount || 0).toLocaleString('en-US');
+    return L(`${chars} 字符`, `${chars} chars`);
+  }
+
+  function isRemoteSshHost() {
+    try {
+      const href = String((window.location && window.location.href) || '');
+      if (/ssh-remote/i.test(href)) return true;
+      const title = String((document && document.title) || '');
+      if (/\[SSH:\s*[^\]]+\]/i.test(title)) return true;
+      const auth = String((window.__APP_CONFIG__ && window.__APP_CONFIG__.remoteAuthority) || '');
+      if (/ssh-remote/i.test(auth)) return true;
+    } catch {}
+    return false;
+  }
+
+  function measureUtf8Bytes(str) {
+    const s = String(str || '');
+    if (typeof TextEncoder === 'function') {
+      try {
+        return new TextEncoder().encode(s).byteLength;
+      } catch {}
+    }
+    if (typeof Blob === 'function') {
+      try {
+        return new Blob([s]).size;
+      } catch {}
+    }
+    return s.length;
+  }
+
+  function encodeUtf8Bytes(str) {
+    const s = String(str || '');
+    if (typeof TextEncoder === 'function') {
+      try {
+        return new TextEncoder().encode(s);
+      } catch {}
+    }
+    const out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
+    return out;
+  }
+
+  function classifyPastedTextPrefix(text) {
+    const raw = String(text || '');
+    const normHead = raw.slice(0, 1024).replace(/\r\n/g, '\n');
+    const tail = raw.slice(-256).trim();
+    const headLines = normHead.split('\n').slice(0, 12);
+    const trimmedHead = normHead.trimStart();
+
+    if (
+      /^(?:diff --git |Index: |--- a\/)/m.test(normHead.slice(0, 256)) ||
+      (/\n@@ -\d+/.test(normHead) && /\n\+\+\+ /.test(normHead))
+    ) {
+      return 'git-diff';
+    }
+
+    const stackFrameCount = headLines.filter((ln) => /^\s+at\s+\S+/.test(ln)).length;
+    if (
+      /Traceback \(most recent call last\):|UnhandledPromiseRejection|Caused by:|Segmentation fault|\bpanic:/i.test(normHead) ||
+      stackFrameCount >= 2 ||
+      headLines.some((ln) => /^(?:[\w.$]*(?:Error|Exception):|\[(?:ERROR|FATAL)\b)/.test(ln.trim()))
+    ) {
+      return 'error-log';
+    }
+
+    if (
+      (trimmedHead.startsWith('{') && tail.endsWith('}')) ||
+      (trimmedHead.startsWith('[') && tail.endsWith(']'))
+    ) {
+      if (raw.length <= 262144) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') return 'json-data';
+        } catch {}
+      } else if (/^(?:\{\s*"|\[\s*[\{\["0-9tfn-])/.test(trimmedHead)) {
+        return 'json-data';
+      }
+    }
+
+    const promptLineCount = headLines.filter((ln) =>
+      /^(?:\$\s+|%\s+|❯\s+|>\s+(?:npm|node|git|pnpm|yarn|python|pytest|cargo|go)\b)/.test(ln.trimStart())
+    ).length;
+    if (
+      normHead.includes('\x1b[') ||
+      promptLineCount >= 2 ||
+      /(?:^|\n)(?:npm ERR!|FAIL\s+\S|error TS\d+:|TAP version \d+)/.test(normHead)
+    ) {
+      return 'terminal-output';
+    }
+
+    return 'snippet';
+  }
+
+  function collectAttachmentNamesLower(existingList) {
+    const taken = new Set();
+    if (!Array.isArray(existingList)) return taken;
+    for (const item of existingList) {
+      if (!item || typeof item !== 'object') continue;
+      const candidates = [item.description, item.displayName, item.name, item.fileName];
+      if (typeof item.uri === 'string' && item.uri) {
+        const base = item.uri.split('/').pop() || '';
+        if (base) {
+          try {
+            candidates.push(decodeURIComponent(base));
+          } catch {
+            candidates.push(base);
+          }
+        }
+      }
+      for (const c of candidates) {
+        const s = String(c || '').trim().toLowerCase();
+        if (s) taken.add(s);
+      }
+    }
+    return taken;
+  }
+
+  function allocateSemanticPasteFileName(text, existingList) {
+    const prefix = classifyPastedTextPrefix(text);
+    const taken = collectAttachmentNamesLower(existingList);
+    let seq = 1;
+    while (taken.has(`${prefix}-${seq}.txt`)) seq += 1;
+    return `${prefix}-${seq}.txt`;
+  }
+
+  function allowsPlainTextMime(map) {
+    if (!map || typeof map !== 'object') return true;
+    if (typeof map.get === 'function') return map.get('text/plain') !== false;
+    if (Object.prototype.hasOwnProperty.call(map, 'text/plain')) return map['text/plain'] !== false;
+    return true;
+  }
+
+  function readFiberForEl(el) {
+    if (!el || typeof el !== 'object') return null;
+    if (typeof activeReactFiber === 'function') {
+      const af = activeReactFiber(el);
+      if (af) return af;
+    }
+    const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+    return fk ? el[fk] : null;
+  }
+
+  function resolveScopedNativeComposerForPaste(editableEl) {
+    const boxEl =
+      editableEl && typeof editableEl.closest === 'function'
+        ? editableEl.closest(LONG_PASTE_NATIVE_ROOT_SEL)
+        : null;
+    if (!boxEl) return null;
+
+    let composerCtx = null;
+    let inputBoxRef = null;
+    let supportsPlainText = true;
+    const checkMimeObj = (obj) => {
+      if (!obj || typeof obj !== 'object') return;
+      if (obj.supportedMimeTypes && !allowsPlainTextMime(obj.supportedMimeTypes)) {
+        supportsPlainText = false;
+      }
+      if (obj.selectedModel && obj.selectedModel.supportedMimeTypes && !allowsPlainTextMime(obj.selectedModel.supportedMimeTypes)) {
+        supportsPlainText = false;
+      }
+      const cModel = obj.cascadeContext && obj.cascadeContext.state && obj.cascadeContext.state.selectedModel;
+      if (cModel && cModel.supportedMimeTypes && !allowsPlainTextMime(cModel.supportedMimeTypes)) {
+        supportsPlainText = false;
+      }
+    };
+
+    const inspectChain = (startEl) => {
+      let f = readFiberForEl(startEl);
+      for (let i = 0; i < 50 && f; i++, f = f.return) {
+        const pr = f.memoizedProps;
+        if (pr && typeof pr === 'object') {
+          checkMimeObj(pr);
+          if (pr.value && typeof pr.value === 'object') {
+            checkMimeObj(pr.value);
+            if (!composerCtx && pr.value.inputBoxRef) composerCtx = pr.value;
+            if (!inputBoxRef && pr.value.inputBoxRef && pr.value.inputBoxRef.current) {
+              inputBoxRef = pr.value.inputBoxRef;
+            }
+          }
+          if (!inputBoxRef && pr.inputBoxRef && pr.inputBoxRef.current) {
+            inputBoxRef = pr.inputBoxRef;
+          }
+        }
+        let dep = f.dependencies ? f.dependencies.firstContext : null;
+        while (dep) {
+          const v = dep.memoizedValue;
+          if (v && typeof v === 'object') {
+            checkMimeObj(v);
+            if (!composerCtx && v.inputBoxRef) composerCtx = v;
+            if (!inputBoxRef && v.inputBoxRef && v.inputBoxRef.current) {
+              inputBoxRef = v.inputBoxRef;
+            }
+          }
+          dep = dep.next;
+        }
+      }
+    };
+
+    inspectChain(editableEl);
+    if (!inputBoxRef || supportsPlainText) {
+      inspectChain(boxEl);
+    }
+    const triggerEl = boxEl.querySelector('button[data-testid="model-selector-trigger"]');
+    if (triggerEl && supportsPlainText) {
+      inspectChain(triggerEl);
+    }
+
+    const ref = (composerCtx && composerCtx.inputBoxRef && composerCtx.inputBoxRef.current) || (inputBoxRef && inputBoxRef.current) || null;
+    if (!ref) return null;
+    if (ref.supportedMimeTypes && !allowsPlainTextMime(ref.supportedMimeTypes)) {
+      supportsPlainText = false;
+    }
+    return {
+      boxEl,
+      ref,
+      context: composerCtx || { inputBoxRef: { current: ref } },
+      supportsPlainText
+    };
+  }
+
+  function insertTextIntoNativeComposer(composerCtx, editableEl, text) {
+    const value = String(text ?? '');
+    if (!value) return true;
+    const ref = composerCtx && composerCtx.inputBoxRef && composerCtx.inputBoxRef.current;
+    const ed = ref && ref.lexicalRef && ref.lexicalRef.current;
+    const selBefore = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    const hadCaretInside = Boolean(
+      editableEl && selBefore && selBefore.rangeCount > 0 && editableEl.contains(selBefore.anchorNode)
+    );
+    try {
+      if (ed && typeof ed.focus === 'function') ed.focus();
+    } catch {}
+    try {
+      if (editableEl && typeof editableEl.focus === 'function') editableEl.focus();
+    } catch {}
+    if (editableEl && !hadCaretInside && typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
+      try {
+        const endRange = document.createRange();
+        endRange.selectNodeContents(editableEl);
+        endRange.collapse(false);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(endRange);
+        }
+      } catch {}
+    }
+
+    if (typeof document.execCommand === 'function') {
+      try {
+        if (document.execCommand('insertText', false, value)) return true;
+      } catch {}
+    }
+
+    if (ed && ed._nodes && typeof ed.update === 'function') {
+      const ParaNode = ed._nodes.get('paragraph') && ed._nodes.get('paragraph').klass;
+      const TextNode = ed._nodes.get('text') && ed._nodes.get('text').klass;
+      const LineBreakNode = ed._nodes.get('linebreak') && ed._nodes.get('linebreak').klass;
+      if (ParaNode && TextNode) {
+        let updated = false;
+        try {
+          ed.update(
+            () => {
+              const rootNode = ed.getEditorState()._nodeMap.get('root')?.getWritable?.();
+              if (!rootNode) return;
+              let targetPara =
+                typeof rootNode.getLastChild === 'function' ? rootNode.getLastChild() : null;
+              if (!targetPara || typeof targetPara.append !== 'function') {
+                targetPara = new ParaNode();
+                rootNode.append(targetPara);
+              }
+              const lines = value.split(/\r?\n/);
+              lines.forEach((line, i) => {
+                if (i > 0 && LineBreakNode) targetPara.append(new LineBreakNode());
+                if (line) targetPara.append(new TextNode(line));
+              });
+              if (typeof targetPara.selectEnd === 'function') targetPara.selectEnd();
+              updated = true;
+            },
+            { discrete: true }
+          );
+        } catch {}
+        if (updated) return true;
+      }
+    }
+
+    if (editableEl) {
+      const beforeText = editableEl.textContent || '';
+      try {
+        const InputEvt =
+          (typeof window !== 'undefined' && window.InputEvent) ||
+          (typeof InputEvent === 'function' ? InputEvent : null);
+        const ev = InputEvt
+          ? new InputEvt('beforeinput', { inputType: 'insertText', data: value, bubbles: true, cancelable: true })
+          : Object.assign(new Event('beforeinput', { bubbles: true, cancelable: true }), {
+              inputType: 'insertText',
+              data: value
+            });
+        editableEl.dispatchEvent(ev);
+      } catch {}
+      if ((editableEl.textContent || '') !== beforeText) return true;
+      try {
+        const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+        if (sel && sel.rangeCount > 0 && editableEl.contains(sel.anchorNode)) {
+          const range = sel.getRangeAt(0);
+          range.deleteContents();
+          const tn = document.createTextNode(value);
+          range.insertNode(tn);
+          range.setStartAfter(tn);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } else {
+          editableEl.textContent = `${beforeText}${value}`;
+        }
+        editableEl.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  let activePastePillState = null;
+
+  function dismissPasteAttachPill() {
+    if (!activePastePillState) return;
+    const st = activePastePillState;
+    activePastePillState = null;
+    if (st.timer) cancelLater(st.timer);
+    if (st.onKeyDown) {
+      try {
+        document.removeEventListener('keydown', st.onKeyDown, true);
+      } catch {}
+    }
+    if (st.onRoute) {
+      try {
+        window.removeEventListener('popstate', st.onRoute);
+      } catch {}
+    }
+    if (st.onSendClick) {
+      try {
+        document.removeEventListener('click', st.onSendClick, true);
+      } catch {}
+    }
+    if (st.el && st.el.parentNode) {
+      try {
+        st.el.remove();
+      } catch {}
+    }
+  }
+
+  function showPasteAttachUndoPill({ anchorEl, fileName, lineCount, charCount, canUndo, onUndo }) {
+    dismissPasteAttachPill();
+    if (disposed || !document.body || !fileName) return;
+    const metaStr = formatPasteSnippetMeta(lineCount, charCount);
+    const pill = document.createElement('div');
+    pill.id = 'ag-paste-attach-pill';
+    pill.className = 'ag-paste-attach-pill';
+    pill.setAttribute('role', 'status');
+    pill.setAttribute('data-ag-i18n-ignore', '1');
+    pill.innerHTML = `
+      <span class="ag-paste-pill-icon">${SVG_PASTE_SNIPPET_ICON}</span>
+      <span class="ag-paste-pill-text">${escapeHtml(
+        L(`已折叠为 ${fileName}（${metaStr}）`, `Folded into ${fileName} (${metaStr})`)
+      )}</span>
+      ${
+        canUndo && typeof onUndo === 'function'
+          ? `<button type="button" class="ag-paste-pill-action" data-ag-paste-inline="1">${escapeHtml(
+              L('展开为正文', 'Paste inline')
+            )}</button>`
+          : ''
+      }
+      <button type="button" class="ag-paste-pill-close" data-ag-paste-close="1" aria-label="${escapeHtml(
+        L('关闭提示', 'Dismiss')
+      )}">×</button>
+    `;
+
+    const rect = anchorEl && typeof anchorEl.getBoundingClientRect === 'function' ? anchorEl.getBoundingClientRect() : null;
+    if (rect && rect.width > 0 && rect.height > 0 && typeof window.innerHeight === 'number' && window.innerHeight > 0) {
+      const bottomPx = Math.max(16, Math.round(window.innerHeight - rect.top + 8));
+      const leftPx = Math.max(12, Math.min(Math.max(12, window.innerWidth - 360), Math.round(rect.left + 8)));
+      pill.style.bottom = `${bottomPx}px`;
+      pill.style.left = `${leftPx}px`;
+    } else {
+      pill.style.bottom = '24px';
+      pill.style.right = '24px';
+    }
+    document.body.appendChild(pill);
+
+    const onKeyDown = (ev) => {
+      if (!ev) return;
+      if (ev.key === 'Escape') {
+        dismissPasteAttachPill();
+        return;
+      }
+      if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && anchorEl && ev.target && anchorEl.contains(ev.target)) {
+        dismissPasteAttachPill();
+      }
+    };
+    const onRoute = () => dismissPasteAttachPill();
+    const onSendClick = (ev) => {
+      const t = ev && ev.target;
+      if (
+        t &&
+        typeof t.closest === 'function' &&
+        t.closest('button[data-testid="send-button"], button[data-testid="input-send-button"]')
+      ) {
+        dismissPasteAttachPill();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('popstate', onRoute);
+    document.addEventListener('click', onSendClick, true);
+
+    const scheduleAutoDismiss = () => later(dismissPasteAttachPill, 3800);
+    const st = { el: pill, timer: scheduleAutoDismiss(), onKeyDown, onRoute, onSendClick, anchorEl };
+    activePastePillState = st;
+
+    pill.addEventListener('mouseenter', () => {
+      if (activePastePillState === st && st.timer) {
+        cancelLater(st.timer);
+        st.timer = 0;
+      }
+    });
+    pill.addEventListener('mouseleave', () => {
+      if (activePastePillState === st && !st.timer) {
+        st.timer = scheduleAutoDismiss();
+      }
+    });
+    const inlineBtn = pill.querySelector('[data-ag-paste-inline="1"]');
+    if (inlineBtn) {
+      inlineBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        dismissPasteAttachPill();
+        try {
+          onUndo();
+        } catch {}
+      });
+    }
+    const closeBtn = pill.querySelector('[data-ag-paste-close="1"]');
+    if (closeBtn) {
+      closeBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        dismissPasteAttachPill();
+      });
+    }
+  }
+
+  const onNativeComposerPasteCapture = (e) => {
+    if (disposed || !FEAT.longPasteAttach || !e || e.defaultPrevented || e.altKey) return;
+    const rawTarget = e.target;
+    const targetEl = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+    if (!targetEl || typeof targetEl.closest !== 'function') return;
+    if (targetEl.closest(LONG_PASTE_EXCLUDED_SEL)) return;
+    const editable = targetEl.closest('[contenteditable="true"]');
+    if (!editable) return;
+    const boxEl = editable.closest(LONG_PASTE_NATIVE_ROOT_SEL);
+    if (!boxEl) return;
+
+    const clip = e.clipboardData;
+    if (!clip) return;
+    if (clip.files && clip.files.length > 0) return;
+    if (clip.items && Array.from(clip.items).some((it) => it && it.kind === 'file')) return;
+    const pasted = typeof clip.getData === 'function' ? String(clip.getData('text/plain') || '') : '';
+    if (!pasted) return;
+    const normalizedLen = pasted.replace(/\r\n/g, '\n').length;
+    if (normalizedLen < currentLongPasteThreshold) return;
+    if (measureUtf8Bytes(pasted) > LONG_PASTE_MAX_BYTES) return;
+    if (isRemoteSshHost() || typeof File !== 'function') return;
+
+    const target = resolveScopedNativeComposerForPaste(editable);
+    if (!target || !target.ref || typeof target.ref.attachFiles !== 'function' || !target.supportsPlainText) return;
+    const ref = target.ref;
+    const existingRaw = typeof ref.getMediaAttachments === 'function' ? ref.getMediaAttachments() : [];
+    if (!Array.isArray(existingRaw) || existingRaw.length >= LONG_PASTE_MAX_ATTACHMENTS) return;
+
+    const fileName = allocateSemanticPasteFileName(pasted, existingRaw);
+    const file = new File([pasted], fileName, { type: 'text/plain' });
+    const beforeSnapshot = existingRaw.slice();
+    const beforeCount = beforeSnapshot.length;
+    const lineCount = pasted.split(/\r?\n/).length;
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    const fallbackRestore = () => {
+      if (!disposed) insertTextIntoNativeComposer(target.context, editable, pasted);
+    };
+
+    try {
+      Promise.resolve(ref.attachFiles([file]))
+        .then(() => {
+          if (disposed) return;
+          const hasGetter = typeof ref.getMediaAttachments === 'function';
+          const afterList = hasGetter ? ref.getMediaAttachments() : null;
+          if (hasGetter && (!Array.isArray(afterList) || afterList.length <= beforeCount)) {
+            fallbackRestore();
+            return;
+          }
+          const addedEntry = Array.isArray(afterList)
+            ? afterList.find((item) => !beforeSnapshot.includes(item)) || afterList[afterList.length - 1]
+            : null;
+          showPasteAttachUndoPill({
+            anchorEl: target.boxEl,
+            fileName,
+            lineCount,
+            charCount: normalizedLen,
+            canUndo: typeof ref.setMediaAttachments === 'function',
+            onUndo: () => {
+              if (disposed) return;
+              if (typeof ref.setMediaAttachments === 'function' && typeof ref.getMediaAttachments === 'function') {
+                try {
+                  const curList = (ref.getMediaAttachments() || []).slice();
+                  let rmIdx = addedEntry ? curList.indexOf(addedEntry) : -1;
+                  if (rmIdx === -1) {
+                    const targetLower = fileName.toLowerCase();
+                    for (let i = curList.length - 1; i >= 0; i--) {
+                      const nm = String(
+                        curList[i]?.description || curList[i]?.displayName || curList[i]?.name || curList[i]?.fileName || ''
+                      )
+                        .trim()
+                        .toLowerCase();
+                      if (nm === targetLower) {
+                        rmIdx = i;
+                        break;
+                      }
+                    }
+                  }
+                  if (rmIdx >= 0) {
+                    curList.splice(rmIdx, 1);
+                    ref.setMediaAttachments(curList);
+                  }
+                } catch {}
+              }
+              insertTextIntoNativeComposer(target.context, editable, pasted);
+            }
+          });
+        })
+        .catch(fallbackRestore);
+    } catch {
+      fallbackRestore();
+    }
+  };
+  document.addEventListener('paste', onNativeComposerPasteCapture, true);
+
+  /* ==========================================================================
    * 9. Native Settings -> `UI Enhancements` / `界面增强` Live Module Toggle Panel
    *    - Injects `settings-nav-item-ClaudeUX` right after `Appearance` (`外观`)
    *      inside `[data-testid="settings-sidebar"]`.
@@ -7949,6 +8540,14 @@
           'Expands an inline editor inside the user bubble with file-revert preview and attachment preservation'
         ],
         [
+          'claudeUxLongPasteAttach',
+          'longPasteAttach',
+          '超长粘贴折叠为文本附件',
+          'Fold Long Pastes as Text Snippets',
+          '在对话或项目输入框粘贴大段日志与代码时，自动转为会话私有 .txt 附件（不写入工作区，按住 ⌥ 粘贴或受限时回退原生粘贴）',
+          'Converts long pasted logs or code into session-private .txt snippets without touching your workspace (hold Option or on limits to paste inline)'
+        ],
+        [
           'claudeUxFolderStatus',
           'folderStatus',
           '折叠项目状态聚合角标',
@@ -8033,7 +8632,30 @@
                     <div class="ag-cux-settings-desc">${escapeHtml(L(descZh, descEn))}</div>
                   </div>
                   <button type="button" class="ag-claude-switch" role="switch" data-ag-cux-switch="${modKey}" data-ag-cux-feat="${featKey}" aria-label="${escapeHtml(L(titleZh, titleEn))}" aria-checked="${Boolean(FEAT[featKey])}"><span></span></button>
+                </div>${
+                  modKey === 'claudeUxLongPasteAttach'
+                    ? `
+                <div class="ag-cux-settings-row ag-cux-settings-subrow" data-ag-cux-paste-threshold-row${FEAT.longPasteAttach ? '' : ' hidden'}>
+                  <div style="min-width:0">
+                    <div class="ag-cux-settings-title">${escapeHtml(L('自动转换字符阈值', 'Auto-Convert Character Threshold'))}</div>
+                    <div class="ag-cux-settings-desc">${escapeHtml(
+                      L(
+                        '粘贴文本达到该长度时转为 .txt 附件（1,000 – 8,000 字符，步长 500）',
+                        'Convert pasted text at or above this length into a .txt snippet (1,000 – 8,000 chars, step 500)'
+                      )
+                    )}</div>
+                  </div>
+                  <div class="ag-cux-range-wrap">
+                    <input type="range" class="ag-cux-range" data-ag-cux-paste-range min="${LONG_PASTE_MIN_CHARS}" max="${LONG_PASTE_MAX_CHARS}" step="${LONG_PASTE_STEP_CHARS}" value="${currentLongPasteThreshold}" style="--ag-range-pct:${Math.round(
+                      ((currentLongPasteThreshold - LONG_PASTE_MIN_CHARS) / (LONG_PASTE_MAX_CHARS - LONG_PASTE_MIN_CHARS)) * 100
+                    )}%" aria-label="${escapeHtml(L('自动转换字符阈值', 'Auto-Convert Character Threshold'))}" />
+                    <span class="ag-cux-range-val" data-ag-cux-paste-val>${escapeHtml(
+                      formatPasteThresholdBadge(currentLongPasteThreshold)
+                    )}</span>
+                  </div>
                 </div>`
+                    : ''
+                }`
                 )
                 .join('')}
               ${
@@ -8079,6 +8701,25 @@
         setCjkScaleOverride(btn.getAttribute('data-ag-cux-cjk-scale'));
       });
     });
+    const pasteRange = panel.querySelector('[data-ag-cux-paste-range]');
+    if (pasteRange) {
+      const updateRangePreview = (raw) => {
+        const next = normalizeLongPasteThreshold(raw);
+        if (next === null) return null;
+        currentLongPasteThreshold = next;
+        const pct = Math.round(((next - LONG_PASTE_MIN_CHARS) / (LONG_PASTE_MAX_CHARS - LONG_PASTE_MIN_CHARS)) * 100);
+        pasteRange.style.setProperty('--ag-range-pct', `${pct}%`);
+        const valEl = panel.querySelector('[data-ag-cux-paste-val]');
+        if (valEl) valEl.textContent = formatPasteThresholdBadge(next);
+        return next;
+      };
+      pasteRange.addEventListener('input', () => {
+        updateRangePreview(pasteRange.value);
+      });
+      pasteRange.addEventListener('change', () => {
+        setLongPasteThresholdOverride(pasteRange.value);
+      });
+    }
   }
 
   function applyImmediateFeatureEffects(featKey, on) {
@@ -8090,6 +8731,7 @@
       if (settingsPanelEl && !settingsPanelEl.hidden) {
         renderSettingsPanelContent(settingsPanelEl);
       }
+      dismissPasteAttachPill();
       syncSettingsStatsGroup();
       if (modelPopoverOpen) renderModelPopovers();
       if (quotaPopoverOpen) renderQuotaPopoverBody();
@@ -8141,6 +8783,8 @@
       document.querySelectorAll('.ag-orbit-dots, .ag-elapsed-timer').forEach((n) => n.remove());
     } else if (featKey === 'inlineUndo' && !on) {
       closeInlineEdit(false);
+    } else if (featKey === 'longPasteAttach' && !on) {
+      dismissPasteAttachPill();
     } else if (featKey === 'codeFold' && !on) {
       teardownCodeBlocks();
     } else if (featKey === 'overviewPanel') {
@@ -8182,6 +8826,7 @@
       updatedAt,
       modules: modulesPayload,
       cjkFontScale: currentCjkScale,
+      longPasteThreshold: currentLongPasteThreshold,
       uiState: {
         recentCollapsed: Boolean(recentCollapsed),
         unifiedRecentCollapsed: Boolean(unifiedRecentCollapsed)
@@ -8216,6 +8861,16 @@
     flashSettingsSavedToast();
   }
 
+  function setLongPasteThresholdOverride(rawThreshold) {
+    const next = normalizeLongPasteThreshold(rawThreshold);
+    if (next === null) return;
+    currentLongPasteThreshold = next;
+    localModOverrides.longPasteThreshold = next;
+    persistUiPrefsToDaemon();
+    syncSettingsSwitchesUi();
+    flashSettingsSavedToast();
+  }
+
   function setModuleOverride(modKey, featKey, nextBool) {
     const val = Boolean(nextBool);
     localModOverrides[modKey] = val;
@@ -8246,6 +8901,22 @@
     settingsPanelEl.querySelectorAll('[data-ag-cux-cjk-scale]').forEach((btn) => {
       btn.setAttribute('aria-checked', String(btn.getAttribute('data-ag-cux-cjk-scale') === currentCjkScale));
     });
+    const pasteRow = settingsPanelEl.querySelector('[data-ag-cux-paste-threshold-row]');
+    if (pasteRow) {
+      pasteRow.hidden = !FEAT.longPasteAttach;
+    }
+    const pasteRange = settingsPanelEl.querySelector('[data-ag-cux-paste-range]');
+    if (pasteRange) {
+      pasteRange.value = String(currentLongPasteThreshold);
+      const pct = Math.round(
+        ((currentLongPasteThreshold - LONG_PASTE_MIN_CHARS) / (LONG_PASTE_MAX_CHARS - LONG_PASTE_MIN_CHARS)) * 100
+      );
+      pasteRange.style.setProperty('--ag-range-pct', `${pct}%`);
+    }
+    const pasteVal = settingsPanelEl.querySelector('[data-ag-cux-paste-val]');
+    if (pasteVal) {
+      pasteVal.textContent = formatPasteThresholdBadge(currentLongPasteThreshold);
+    }
   }
 
   function closeClaudeUxSettingsPane() {
@@ -9462,11 +10133,87 @@
     return added;
   }
 
+  function tryHandlePdComposerLongPaste(project, compInput, compBox, e, onUpdated) {
+    if (disposed || !FEAT.longPasteAttach || !project || !project.id || !compInput || !e || e.defaultPrevented || e.altKey) {
+      return false;
+    }
+    const clip = e.clipboardData;
+    if (!clip) return false;
+    if (clip.files && clip.files.length > 0) return false;
+    if (clip.items && Array.from(clip.items).some((it) => it && it.kind === 'file')) return false;
+    const pasted = typeof clip.getData === 'function' ? String(clip.getData('text/plain') || '') : '';
+    if (!pasted) return false;
+    const normalizedLen = pasted.replace(/\r\n/g, '\n').length;
+    if (normalizedLen < currentLongPasteThreshold) return false;
+    if (measureUtf8Bytes(pasted) > LONG_PASTE_MAX_BYTES) return false;
+    if (isRemoteSshHost() || typeof File !== 'function') return false;
+
+    const list = getProjectMediaList(project.id, true);
+    if (list.length >= LONG_PASTE_MAX_ATTACHMENTS) return false;
+
+    const fileName = allocateSemanticPasteFileName(pasted, list);
+    const bytes = encodeUtf8Bytes(pasted);
+    const file = new File([pasted], fileName, { type: 'text/plain' });
+    const id = `pdm-${++pdMediaSeq}`;
+    const lineCount = pasted.split(/\r?\n/).length;
+    const selStart = typeof compInput.selectionStart === 'number' ? compInput.selectionStart : (compInput.value || '').length;
+    const selEnd = typeof compInput.selectionEnd === 'number' ? compInput.selectionEnd : selStart;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    list.push({
+      id,
+      kind: 'text',
+      file,
+      name: fileName,
+      mimeType: 'text/plain',
+      text: pasted,
+      lineCount,
+      charCount: normalizedLen,
+      bytes
+    });
+    if (typeof onUpdated === 'function') onUpdated();
+
+    showPasteAttachUndoPill({
+      anchorEl: compBox || compInput,
+      fileName,
+      lineCount,
+      charCount: normalizedLen,
+      canUndo: true,
+      onUndo: () => {
+        if (disposed) return;
+        const cur = getProjectMediaList(project.id, false);
+        if (cur) {
+          const idx = cur.findIndex((x) => x.id === id);
+          if (idx >= 0) cur.splice(idx, 1);
+          if (!cur.length) projectComposerMedia.delete(project.id);
+        }
+        const liveInput = document.getElementById('ag-pd-composer-input') || compInput;
+        if (liveInput && liveInput.isConnected) {
+          const curVal = liveInput.value || '';
+          const s = typeof liveInput.selectionStart === 'number' ? liveInput.selectionStart : Math.min(selStart, curVal.length);
+          const en = typeof liveInput.selectionEnd === 'number' ? liveInput.selectionEnd : Math.min(selEnd, curVal.length);
+          liveInput.value = `${curVal.slice(0, s)}${pasted}${curVal.slice(en)}`;
+          const nextPos = s + pasted.length;
+          liveInput.focus();
+          try {
+            liveInput.setSelectionRange(nextPos, nextPos);
+          } catch {}
+          liveInput.dispatchEvent(new Event('input', { bubbles: true }));
+        } else if (typeof onUpdated === 'function') {
+          onUpdated();
+        }
+      }
+    });
+    return true;
+  }
+
   function syncPdMediaStrip(project, onMutated) {
     const strip = document.getElementById('ag-pd-media-strip');
     if (!strip || !project) return;
     const list = getProjectMediaList(project.id, false);
-    const sig = list && list.length ? list.map((m) => m.id).join(',') : '';
+    const sig = list && list.length ? list.map((m) => `${m.id}:${m.kind || 'img'}:${FEAT.i18n ? 'zh' : 'en'}`).join(',') : '';
     if (strip.dataset.agMediaSig === sig) return;
     strip.dataset.agMediaSig = sig;
     if (!list || !list.length) {
@@ -9476,12 +10223,25 @@
     }
     strip.style.display = 'flex';
     strip.innerHTML = list
-      .map(
-        (m) => `<div class="ag-pd-media-card" data-ag-pd-media-id="${escapeHtml(m.id)}" title="${escapeHtml(m.name)}">
+      .map((m) => {
+        if (m.kind === 'text' || m.mimeType === 'text/plain') {
+          const metaStr = formatPasteSnippetMeta(m.lineCount || 1, m.charCount || (m.text ? m.text.length : 0));
+          return `<div class="ag-pd-media-card ag-pd-media-card-text" data-ag-pd-media-id="${escapeHtml(m.id)}" data-ag-pd-media-kind="text" title="${escapeHtml(`${m.name} (${metaStr})`)}">
+          <div class="ag-pd-text-card-body">
+            <span class="ag-pd-text-badge">TXT</span>
+            <div class="ag-pd-text-card-info">
+              <span class="ag-pd-text-name">${escapeHtml(m.name)}</span>
+              <span class="ag-pd-text-meta">${escapeHtml(metaStr)}</span>
+            </div>
+          </div>
+          <button type="button" class="ag-pd-media-rm" data-ag-pd-media-rm="${escapeHtml(m.id)}" aria-label="${escapeHtml(L('移除文本附件', 'Remove text attachment'))}">×</button>
+        </div>`;
+        }
+        return `<div class="ag-pd-media-card" data-ag-pd-media-id="${escapeHtml(m.id)}" title="${escapeHtml(m.name)}">
           <img class="ag-pd-media-img" src="${escapeHtml(m.dataUrl)}" alt="${escapeHtml(m.name)}" />
           <button type="button" class="ag-pd-media-rm" data-ag-pd-media-rm="${escapeHtml(m.id)}" aria-label="${escapeHtml(L('移除图片', 'Remove image'))}">×</button>
-        </div>`
-      )
+        </div>`;
+      })
       .join('');
     strip.querySelectorAll('[data-ag-pd-media-rm]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -9493,6 +10253,7 @@
         const idx = cur.findIndex((x) => x.id === mid);
         if (idx >= 0) cur.splice(idx, 1);
         if (!cur.length) projectComposerMedia.delete(project.id);
+        dismissPasteAttachPill();
         syncPdMediaStrip(project, onMutated);
         if (typeof onMutated === 'function') onMutated();
       });
@@ -10903,7 +11664,7 @@
       description: m.name || 'pasted-image.png',
       payload: { case: 'inlineData', value: m.bytes || new Uint8Array(0) },
       uri: '',
-      thumbnail: m.bytes || new Uint8Array(0),
+      thumbnail: /^image\//i.test(m.mimeType || '') ? m.bytes || new Uint8Array(0) : new Uint8Array(0),
       durationSeconds: 0,
       mediaId: '',
       displayName: '',
@@ -11790,6 +12551,7 @@
       const mMap = getProjectMentionMap(project.id, false);
       const mentionEntries = mMap ? [...mMap.values()] : [];
       const rollbackDraft = { raw, mentionEntries: mentionEntries.slice(), mediaArr: mediaArr.slice() };
+      dismissPasteAttachPill();
       if (compInput) compInput.value = '';
       projectComposerDrafts.delete(project.id);
       projectComposerMedia.delete(project.id);
@@ -11859,7 +12621,10 @@
       compInput.addEventListener('paste', (e) => {
         const imgs = extractComposerImageFiles(e.clipboardData);
         const fileMentions = extractDroppedLocalFileMentions(e.clipboardData, { allowUriList: false });
-        if (!imgs.length && !fileMentions.length) return;
+        if (!imgs.length && !fileMentions.length) {
+          tryHandlePdComposerLongPaste(project, compInput, compBox, e, syncSend);
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (fileMentions.length) {
@@ -15845,6 +16610,8 @@
     document.removeEventListener('click', onModelTriggerSwallowMouseClick, true);
     document.removeEventListener('keydown', onModelPopoverKeyDown, true);
     document.removeEventListener('contextmenu', onNativeContextMenuCapture, true);
+    document.removeEventListener('paste', onNativeComposerPasteCapture, true);
+    dismissPasteAttachPill();
     document.removeEventListener('click', onRevertButtonClick, true);
     document.removeEventListener('keydown', onInlineEditDocKeyDown, true);
     document.removeEventListener('mouseenter', onMetricsPillMouseEnter, true);

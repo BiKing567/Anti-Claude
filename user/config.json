@@ -4,6 +4,7 @@
   "preset": "claude-desktop-purewhite",
   "contextLimit": 256000,
   "cjkFontScale": "95",
+  "longPasteThreshold": 2000,
   "modules": {
     "i18n": false,
     "metrics": true,
@@ -20,6 +21,7 @@
     "claudeUxContextRing": true,
     "claudeUxModelMenu": true,
     "claudeUxInlineUndo": true,
+    "claudeUxLongPasteAttach": false,
     "claudeUxFolderStatus": true,
     "claudeUxRecentSection": false,
     "claudeUxProjects": true,
