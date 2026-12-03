@@ -901,8 +901,292 @@
 
   const turnProcExpandedKeys = new Set();
   const TURN_PROC_KEYS_MAX = 120;
+  const TURN_PROC_ANIM_MS = 240;
+  const turnProcBlockCleaners = new WeakMap();
   const SVG_PROC_CHEVRON =
     '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>';
+
+  function isTurnProcAnimAllowed() {
+    if (!FEAT.collapseAnim) return false;
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+    } catch {}
+    return true;
+  }
+
+  function clearTurnProcInlineStyles(el) {
+    if (!el || !el.style) return;
+    el.removeAttribute('data-ag-proc-anim');
+    el.style.removeProperty('height');
+    el.style.removeProperty('margin-top');
+    el.style.removeProperty('margin-bottom');
+    el.style.removeProperty('padding-top');
+    el.style.removeProperty('padding-bottom');
+    el.style.removeProperty('opacity');
+    el.style.removeProperty('transform');
+    el.style.removeProperty('transition');
+  }
+
+  function cancelTurnProcBlockAnim(el, resetStyles = true) {
+    if (!el) return;
+    const cancel = turnProcBlockCleaners.get(el);
+    if (typeof cancel === 'function') {
+      turnProcBlockCleaners.delete(el);
+      cancel(resetStyles);
+    } else if (resetStyles) {
+      clearTurnProcInlineStyles(el);
+    }
+  }
+
+  function cancelBodyProcRaf(body) {
+    if (body && body._agProcAnimRaf) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(body._agProcAnimRaf);
+      body._agProcAnimRaf = 0;
+    }
+  }
+
+  function animateTurnProcBlocks(body, procBlocks, collapse) {
+    if (!body || !procBlocks || !procBlocks.length) return;
+    cancelBodyProcRaf(body);
+    const animAllowed = isTurnProcAnimAllowed();
+    const targetHiddenVal = collapse ? 'true' : 'false';
+
+    if (!animAllowed) {
+      for (const el of procBlocks) {
+        cancelTurnProcBlockAnim(el, true);
+        if (el.getAttribute('data-ag-proc-hidden') !== targetHiddenVal) {
+          el.setAttribute('data-ag-proc-hidden', targetHiddenVal);
+        }
+      }
+      return;
+    }
+
+    const rowGap = (() => {
+      try {
+        return parseFloat(getComputedStyle(body).rowGap) || 0;
+      } catch {
+        return 0;
+      }
+    })();
+    const collapsedMb = rowGap > 0 ? `-${rowGap}px` : '0px';
+
+    if (collapse) {
+      const snaps = [];
+      let totalStartH = 0;
+      for (const el of procBlocks) {
+        const curRect = el.getBoundingClientRect ? el.getBoundingClientRect() : { height: 0 };
+        const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+        const h = curRect.height || 0;
+        totalStartH += h;
+        snaps.push({
+          el,
+          h,
+          mt: cs ? cs.marginTop : '0px',
+          mb: cs ? cs.marginBottom : '0px',
+          pt: cs ? cs.paddingTop : '0px',
+          pb: cs ? cs.paddingBottom : '0px',
+          opacity: cs ? cs.opacity : '1',
+          transform: el.style.transform || 'translateY(0)'
+        });
+      }
+      for (const s of snaps) {
+        cancelTurnProcBlockAnim(s.el, false);
+        if (s.el.getAttribute('data-ag-proc-hidden') !== 'true') {
+          s.el.setAttribute('data-ag-proc-hidden', 'true');
+        }
+      }
+      if (totalStartH <= 0.5) {
+        for (const s of snaps) clearTurnProcInlineStyles(s.el);
+        return;
+      }
+
+      const animating = [];
+      for (const s of snaps) {
+        if (s.h <= 0.5) {
+          clearTurnProcInlineStyles(s.el);
+          continue;
+        }
+        s.el.setAttribute('data-ag-proc-anim', 'collapsing');
+        s.el.style.setProperty('transition', 'none', 'important');
+        s.el.style.height = `${s.h}px`;
+        s.el.style.marginTop = s.mt;
+        s.el.style.marginBottom = s.mb;
+        s.el.style.paddingTop = s.pt;
+        s.el.style.paddingBottom = s.pb;
+        s.el.style.opacity = s.opacity;
+        s.el.style.transform = s.transform;
+        animating.push(s);
+      }
+      if (!animating.length) return;
+      void body.offsetHeight;
+
+      for (const s of animating) {
+        const el = s.el;
+        el.style.removeProperty('transition');
+        let cleaned = false;
+        let fallbackTimer = 0;
+        const cleanup = (resetStyles = true) => {
+          if (cleaned) return;
+          cleaned = true;
+          clearTimeout(fallbackTimer);
+          el.removeEventListener('transitionend', onEnd);
+          if (turnProcBlockCleaners.get(el) === cleanup) turnProcBlockCleaners.delete(el);
+          if (resetStyles) clearTurnProcInlineStyles(el);
+        };
+        const onEnd = (ev) => {
+          if (ev && ev.target === el && ev.propertyName === 'height') cleanup(true);
+        };
+        el.addEventListener('transitionend', onEnd);
+        fallbackTimer = setTimeout(() => cleanup(true), TURN_PROC_ANIM_MS + 80);
+        turnProcBlockCleaners.set(el, cleanup);
+
+        el.style.height = '0px';
+        el.style.marginTop = '0px';
+        el.style.marginBottom = collapsedMb;
+        el.style.paddingTop = '0px';
+        el.style.paddingBottom = '0px';
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(-4px)';
+      }
+      return;
+    }
+
+    /* Expand animation: lock starting frame at 0px (or mid-collapse state) before paint,
+       wait 1 rAF for any React worked-for expansion, then smoothly open to natural height */
+    const hasVisualViewport = (() => {
+      try {
+        const br = body.getBoundingClientRect ? body.getBoundingClientRect() : { width: 0, height: 0 };
+        return br.width > 0 || br.height > 0 || procBlocks.some((el) => el.hasAttribute('data-ag-proc-anim'));
+      } catch {
+        return false;
+      }
+    })();
+
+    const startSnaps = [];
+    for (const el of procBlocks) {
+      const wasAnim = el.hasAttribute('data-ag-proc-anim');
+      const curRect = wasAnim && el.getBoundingClientRect ? el.getBoundingClientRect() : { height: 0 };
+      const cs = wasAnim && typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+      cancelTurnProcBlockAnim(el, false);
+      if (el.getAttribute('data-ag-proc-hidden') !== 'false') {
+        el.setAttribute('data-ag-proc-hidden', 'false');
+      }
+      if (!hasVisualViewport) {
+        clearTurnProcInlineStyles(el);
+        continue;
+      }
+      const startH = wasAnim ? curRect.height || 0 : 0;
+      const startMt = wasAnim && cs ? cs.marginTop : '0px';
+      const startMb = wasAnim && cs ? cs.marginBottom : collapsedMb;
+      const startPt = wasAnim && cs ? cs.paddingTop : '0px';
+      const startPb = wasAnim && cs ? cs.paddingBottom : '0px';
+      const startOp = wasAnim && cs ? cs.opacity : '0';
+      const startTf = wasAnim && el.style.transform ? el.style.transform : 'translateY(-4px)';
+      el.setAttribute('data-ag-proc-anim', 'expanding');
+      el.style.setProperty('transition', 'none', 'important');
+      el.style.height = `${startH}px`;
+      el.style.marginTop = startMt;
+      el.style.marginBottom = startMb;
+      el.style.paddingTop = startPt;
+      el.style.paddingBottom = startPb;
+      el.style.opacity = startOp;
+      el.style.transform = startTf;
+      startSnaps.push({ el, startH, startMt, startMb, startPt, startPb, startOp, startTf });
+    }
+    if (!startSnaps.length) return;
+
+    const runExpandFrame = () => {
+      body._agProcAnimRaf = 0;
+      if (disposed) return;
+      const targets = [];
+      let totalEndH = 0;
+      for (const s of startSnaps) {
+        const el = s.el;
+        if (!el.isConnected || el.getAttribute('data-ag-proc-hidden') === 'true') {
+          clearTurnProcInlineStyles(el);
+          continue;
+        }
+        el.style.setProperty('transition', 'none', 'important');
+        el.style.removeProperty('height');
+        el.style.removeProperty('margin-top');
+        el.style.removeProperty('margin-bottom');
+        el.style.removeProperty('padding-top');
+        el.style.removeProperty('padding-bottom');
+        el.style.removeProperty('opacity');
+        el.style.removeProperty('transform');
+        const endRect = el.getBoundingClientRect ? el.getBoundingClientRect() : { height: 0 };
+        const endCs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+        const endH = endRect.height || 0;
+        totalEndH += endH;
+        targets.push({
+          ...s,
+          endH,
+          endMt: endCs ? endCs.marginTop : '0px',
+          endMb: endCs ? endCs.marginBottom : '0px',
+          endPt: endCs ? endCs.paddingTop : '0px',
+          endPb: endCs ? endCs.paddingBottom : '0px'
+        });
+      }
+      if (totalEndH <= 0.5 || !targets.length) {
+        for (const t of targets) clearTurnProcInlineStyles(t.el);
+        return;
+      }
+
+      const animating = [];
+      for (const t of targets) {
+        if (t.endH <= 0.5 && t.startH <= 0.5) {
+          clearTurnProcInlineStyles(t.el);
+          continue;
+        }
+        t.el.setAttribute('data-ag-proc-anim', 'expanding');
+        t.el.style.height = `${t.startH}px`;
+        t.el.style.marginTop = t.startMt;
+        t.el.style.marginBottom = t.startMb;
+        t.el.style.paddingTop = t.startPt;
+        t.el.style.paddingBottom = t.startPb;
+        t.el.style.opacity = t.startOp;
+        t.el.style.transform = t.startTf;
+        animating.push(t);
+      }
+      if (!animating.length) return;
+      void body.offsetHeight;
+
+      for (const t of animating) {
+        const el = t.el;
+        el.style.removeProperty('transition');
+        let cleaned = false;
+        let fallbackTimer = 0;
+        const cleanup = (resetStyles = true) => {
+          if (cleaned) return;
+          cleaned = true;
+          clearTimeout(fallbackTimer);
+          el.removeEventListener('transitionend', onEnd);
+          if (turnProcBlockCleaners.get(el) === cleanup) turnProcBlockCleaners.delete(el);
+          if (resetStyles) clearTurnProcInlineStyles(el);
+        };
+        const onEnd = (ev) => {
+          if (ev && ev.target === el && ev.propertyName === 'height') cleanup(true);
+        };
+        el.addEventListener('transitionend', onEnd);
+        fallbackTimer = setTimeout(() => cleanup(true), TURN_PROC_ANIM_MS + 80);
+        turnProcBlockCleaners.set(el, cleanup);
+
+        el.style.height = `${t.endH}px`;
+        el.style.marginTop = t.endMt;
+        el.style.marginBottom = t.endMb;
+        el.style.paddingTop = t.endPt;
+        el.style.paddingBottom = t.endPb;
+        el.style.opacity = '1';
+        el.style.transform = 'translateY(0)';
+      }
+    };
+
+    if (typeof requestAnimationFrame === 'function') {
+      body._agProcAnimRaf = requestAnimationFrame(runExpandFrame);
+    } else {
+      runExpandFrame();
+    }
+  }
 
   function rememberTurnProcExpanded(key, expanded) {
     if (!key) return;
@@ -915,9 +1199,16 @@
     }
   }
 
-  function clearTurnProcFold(turnEl) {
+  function clearTurnProcFold(turnEl, preserveWorkingState = false) {
     if (!turnEl) return;
     delete turnEl._agFinalAnswerEl;
+    if (!preserveWorkingState) {
+      delete turnEl._agProcState;
+      delete turnEl._agProcUserClick;
+    }
+    const body = turnEl.querySelector(':scope > h6')?.nextElementSibling;
+    if (body) cancelBodyProcRaf(body);
+    turnEl.querySelectorAll('[data-ag-proc-anim]').forEach((el) => cancelTurnProcBlockAnim(el, true));
     turnEl.querySelectorAll('[data-ag-proc-hidden]').forEach((el) => el.removeAttribute('data-ag-proc-hidden'));
     turnEl.querySelectorAll('.ag-turn-proc-bar').forEach((el) => el.remove());
   }
@@ -925,7 +1216,12 @@
   function clearAllTurnProcFolds() {
     document.querySelectorAll('[data-testid="agent-response"]').forEach((el) => {
       delete el._agFinalAnswerEl;
+      delete el._agProcState;
+      delete el._agProcUserClick;
+      const body = el.querySelector(':scope > h6')?.nextElementSibling;
+      if (body) cancelBodyProcRaf(body);
     });
+    document.querySelectorAll('[data-ag-proc-anim]').forEach((el) => cancelTurnProcBlockAnim(el, true));
     document.querySelectorAll('[data-ag-proc-hidden]').forEach((el) => el.removeAttribute('data-ag-proc-hidden'));
     document.querySelectorAll('.ag-turn-proc-bar').forEach((el) => el.remove());
   }
@@ -1038,6 +1334,7 @@
     if (!key || !turnEl) return;
     const nextExpanded = !turnProcExpandedKeys.has(key);
     rememberTurnProcExpanded(key, nextExpanded);
+    turnEl._agProcUserClick = true;
     const workedBtn = turnEl.querySelector('button[data-testid="worked-for-collapsible"]');
     if (workedBtn) {
       userToggled.add(workedBtn);
@@ -1094,12 +1391,19 @@
     if (!turnEl) return;
     const layout = inspectTurnLayout(turnEl);
     if (!layout || isTurnBusy || AGENT_WORKING_H6_RE.test(layout.rawH6.trim())) {
-      clearTurnProcFold(turnEl);
+      const running = Boolean(layout && (isTurnBusy || AGENT_WORKING_H6_RE.test(layout.rawH6.trim())));
+      if (running) turnEl._agProcState = 'working';
+      clearTurnProcFold(turnEl, running);
       return;
     }
     const { body, blocks, lastWorkedIdx, lastAnswerIdx } = layout;
     if (!body || lastWorkedIdx === -1 || lastAnswerIdx <= lastWorkedIdx) {
-      clearTurnProcFold(turnEl);
+      const stillPreAnswer = Boolean(body && lastWorkedIdx !== -1 && lastAnswerIdx <= lastWorkedIdx);
+      if (stillPreAnswer && turnEl._agProcState === 'working') {
+        clearTurnProcFold(turnEl, true);
+      } else {
+        clearTurnProcFold(turnEl, false);
+      }
       return;
     }
 
@@ -1111,25 +1415,49 @@
     const expanded = turnProcExpandedKeys.has(key);
     turnEl._agFinalAnswerEl = blocks[lastAnswerIdx];
 
-    for (let j = 0; j < blocks.length; j++) {
-      if (j < lastAnswerIdx) {
-        const val = expanded ? 'false' : 'true';
-        if (blocks[j].getAttribute('data-ag-proc-hidden') !== val) {
-          blocks[j].setAttribute('data-ag-proc-hidden', val);
-        }
-      } else if (blocks[j].hasAttribute('data-ag-proc-hidden')) {
-        blocks[j].removeAttribute('data-ag-proc-hidden');
-      }
+    const prevState = turnEl._agProcState;
+    const userClicked = Boolean(turnEl._agProcUserClick);
+    turnEl._agProcUserClick = false;
+    const targetState = expanded ? 'expanded' : 'folded';
+    const shouldAnimate =
+      (userClicked && prevState !== targetState) ||
+      (!expanded && prevState === 'working');
+
+    const procBlocks = blocks.slice(0, lastAnswerIdx);
+    const trailingBlocks = blocks.slice(lastAnswerIdx);
+    for (const tb of trailingBlocks) {
+      cancelTurnProcBlockAnim(tb, true);
+      if (tb.hasAttribute('data-ag-proc-hidden')) tb.removeAttribute('data-ag-proc-hidden');
     }
 
+    const val = expanded ? 'false' : 'true';
+    if (shouldAnimate) {
+      animateTurnProcBlocks(body, procBlocks, !expanded);
+    } else {
+      for (const pb of procBlocks) {
+        if (pb.hasAttribute('data-ag-proc-anim')) {
+          if (pb.getAttribute('data-ag-proc-hidden') !== val) pb.setAttribute('data-ag-proc-hidden', val);
+          continue;
+        }
+        if (pb.getAttribute('data-ag-proc-hidden') !== val) pb.setAttribute('data-ag-proc-hidden', val);
+      }
+    }
+    turnEl._agProcState = targetState;
+
     let bar = body.querySelector(':scope > .ag-turn-proc-bar');
+    const barCreatedNow = !bar;
     if (!bar) {
       bar = document.createElement('button');
       bar.type = 'button';
       bar.className = 'ag-turn-proc-bar';
       bar.setAttribute('data-ag-i18n-ignore', '1');
+      if (prevState === 'working' && isTurnProcAnimAllowed()) {
+        bar.setAttribute('data-ag-proc-bar-enter', '1');
+      }
       bar.addEventListener('click', onTurnProcBarClick);
       body.insertBefore(bar, body.firstChild);
+    } else if (barCreatedNow === false && !prevState) {
+      bar.removeAttribute('data-ag-proc-bar-enter');
     }
     bar._agTurnKey = key;
     bar._agTurnEl = turnEl;

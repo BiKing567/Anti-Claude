@@ -2020,6 +2020,78 @@ test('turnEndFold: toolbar copy button copies only final answer while folded and
   h.close();
 });
 
+test('turnEndFold: animates live turn-end collapse, user expand/collapse toggles, and mid-flight reversal cleanly', { skip }, () => {
+  const html = `
+    <div class="chat-pane">
+      <div class="flex flex-col">
+        <div data-testid="agent-response">
+          <h6 class="sr-only">Agent working</h6>
+          <div class="flex flex-col" style="row-gap: 8px">
+            <div class="px-2 py-1 proc-a"><div class="prose">Working step</div></div>
+            <div class="px-2 py-1 proc-b"><button data-testid="worked-for-collapsible" aria-expanded="false">Worked for 9s</button></div>
+          </div>
+        </div>
+      </div>
+      <div id="antigravity.agentSidePanelInputBox"></div>
+    </div>
+  `;
+  const h = mount(html, { modules: { claudeUxStepUnfold: false, claudeUxTurnEndFold: true, claudeUxCollapseAnimation: true } });
+
+  const turn = h.doc.querySelector('[data-testid="agent-response"]');
+  const body = turn.querySelector('h6').nextElementSibling;
+  const procA = body.querySelector('.proc-a');
+  const procB = body.querySelector('.proc-b');
+
+  /* Stub layout dimensions so animation branch activates deterministically in jsdom */
+  body.getBoundingClientRect = () => ({ width: 520, height: 220, top: 0, left: 0, right: 520, bottom: 220 });
+  procA.getBoundingClientRect = () => ({ width: 520, height: 96, top: 0, left: 0, right: 520, bottom: 96 });
+  procB.getBoundingClientRect = () => ({ width: 520, height: 42, top: 104, left: 0, right: 520, bottom: 146 });
+
+  /* Transition live working turn -> Agent responded with final answer */
+  turn.querySelector('h6').textContent = 'Agent responded';
+  const ans = h.doc.createElement('div');
+  ans.className = 'px-2 py-1';
+  ans.innerHTML = '<div class="prose">Final reply</div>';
+  body.appendChild(ans);
+  h.window.__t.syncStepStream();
+
+  const bar = turn.querySelector('.ag-turn-proc-bar');
+  assert.ok(bar, 'fold bar inserted');
+  assert.equal(bar.getAttribute('data-ag-proc-bar-enter'), '1', 'live completion animates fold bar entry');
+  assert.equal(procA.getAttribute('data-ag-proc-hidden'), 'true');
+  assert.equal(procA.getAttribute('data-ag-proc-anim'), 'collapsing', 'starts height collapse animation');
+  assert.equal(procA.style.height, '0px', 'targets 0px height on collapse');
+  assert.equal(procB.getAttribute('data-ag-proc-anim'), 'collapsing');
+
+  /* Fire transitionend -> cleans up animation marker and inline styles */
+  const endA = Object.assign(new h.window.Event('transitionend'), { propertyName: 'height' });
+  const endB = Object.assign(new h.window.Event('transitionend'), { propertyName: 'height' });
+  procA.dispatchEvent(endA);
+  procB.dispatchEvent(endB);
+  assert.equal(procA.getAttribute('data-ag-proc-anim'), null, 'clears collapsing marker after transitionend');
+  assert.equal(procA.style.height, '', 'clears inline height after collapse');
+
+  /* Click bar to expand -> starts expanding from 0px, then animates to natural height on frame */
+  bar.click();
+  assert.equal(procA.getAttribute('data-ag-proc-hidden'), 'false');
+  assert.equal(procA.getAttribute('data-ag-proc-anim'), 'expanding');
+  assert.equal(procA.style.height, '0px', 'locks starting frame at 0px before paint');
+  h.flushFrames();
+  assert.equal(procA.style.height, '96px', 'animates smoothly to natural measured height');
+  assert.equal(procB.style.height, '42px');
+
+  /* Click bar mid-flight while expanding -> reverses cleanly back to collapsing */
+  bar.click();
+  assert.equal(procA.getAttribute('data-ag-proc-hidden'), 'true');
+  assert.equal(procA.getAttribute('data-ag-proc-anim'), 'collapsing');
+  assert.equal(procA.style.height, '0px');
+
+  /* Clean disposal cancels mid-flight animations and removes fold UI */
+  h.cleanups.forEach((fn) => fn());
+  assert.equal(h.doc.querySelectorAll('.ag-turn-proc-bar, [data-ag-proc-anim], [data-ag-proc-hidden]').length, 0);
+  h.close();
+});
+
 test('fileCards: merges edited turnDiff + final-answer file links, keeps native review card, and powers Open/context menus', { skip }, async () => {
   const html = `
     <section>
