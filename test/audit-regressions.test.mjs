@@ -5954,3 +5954,188 @@ test('[claudeUxFileReveal] daemon revealFile accepts file:// URIs, authorizes br
     fs.rmSync(tmpProj, { recursive: true, force: true });
   }
 });
+test('[Long Paste Attach] daemon saveUiPrefs persists claudeUxLongPasteAttach & clamps longPasteThreshold (without clobbering null), and Project Workbench composer stages TXT snippet cards', { skip: skipDom }, async () => {
+  const daemon = await import(pathToFileURL(path.join(REPO, 'core', 'daemon.mjs')).href);
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const uiPrefsPath = path.join(HERMETIC_DAEMON_STATE, 'ui-prefs.json');
+  const userDir = path.join(HERMETIC_DAEMON_STATE, 'user');
+  fs.mkdirSync(userDir, { recursive: true });
+  fs.copyFileSync(path.join(REPO, 'user', 'config.json'), path.join(userDir, 'config.json'));
+  fs.rmSync(uiPrefsPath, { force: true });
+
+  /* 1. Verify daemon saveUiPrefs clamps [1000, 8000] and never clobbers when longPasteThreshold is omitted/null */
+  const res1 = daemon.saveUiPrefs({
+    modules: { claudeUxLongPasteAttach: true },
+    longPasteThreshold: 5000
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.modules.claudeUxLongPasteAttach, true);
+  assert.equal(res1.longPasteThreshold, 5000);
+
+  const resOmit = daemon.saveUiPrefs({
+    modules: { i18n: true },
+    longPasteThreshold: null
+  });
+  assert.equal(resOmit.longPasteThreshold, 5000, 'null/omitted longPasteThreshold preserves previously saved threshold instead of clamping to 1000');
+
+  const resClampHigh = daemon.saveUiPrefs({ longPasteThreshold: 99999 });
+  assert.equal(resClampHigh.longPasteThreshold, 8000, 'clamps > 8000 down to 8000');
+  const resClampLow = daemon.saveUiPrefs({ longPasteThreshold: 120 });
+  assert.equal(resClampLow.longPasteThreshold, 1000, 'clamps < 1000 up to 1000');
+
+  daemon.rebuildBundleIfNeeded();
+  const boot = daemon.getCachedBootPayload();
+  assert.equal(boot.modules.claudeUxLongPasteAttach, true);
+  assert.equal(boot.config.longPasteThreshold, 1000);
+
+  /* 2. Verify Project Workbench composer stages TXT snippet card, supports Paste inline undo, and submits via inputBoxRef.attachFiles */
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <div id="root">
+        <div class="bg-sidebar">
+          <button data-testid="automations-button">Automations</button>
+          <div data-sidebar-section-drop-id="proj-paste">
+            <button data-testid="project-header" data-project-label="PasteProj">PasteProj</button>
+          </div>
+        </div>
+        <div id="antigravity.agentSidePanelInputBox"></div>
+      </div>
+    </body></html>`,
+    { url: 'http://localhost:3311/', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+
+  const mockRouter = {
+    state: { location: { pathname: '/', search: { project: 'proj-paste' } } },
+    navigate: (opts) => {
+      if (opts && opts.to) mockRouter.state.location.pathname = opts.to;
+      if (opts && opts.search) mockRouter.state.location.search = opts.search;
+    }
+  };
+  const fakeStore = {
+    getState: () => ({
+      sidebarProjects: {
+        projects: [
+          {
+            id: 'proj-paste',
+            name: 'PasteProj',
+            folderUris: ['file:///Users/tester/paste-proj']
+          }
+        ]
+      },
+      trajectorySummaries: { summaries: {}, indexes: { sidebar: [], pinned: [] } }
+    }),
+    subscribe: () => () => {},
+    dispatch: () => {}
+  };
+  const sidebarEl = doc.querySelector('.bg-sidebar');
+  sidebarEl.__reactFiber$test = {
+    memoizedProps: { sidebarStore: fakeStore, sidebarRouter: mockRouter },
+    dependencies: { firstContext: { memoizedValue: { store: fakeStore }, next: null } },
+    return: null
+  };
+  doc.querySelector('[data-testid="project-header"]').__reactFiber$test = sidebarEl.__reactFiber$test;
+
+  let currentAttachments = [];
+  const attachedFileCalls = [];
+  const submittedCalls = [];
+  const mockInputBoxRef = {
+    current: {
+      attachFiles: async (files) => {
+        attachedFileCalls.push(files);
+        currentAttachments = Array.from(files).map((f, idx) => ({
+          $typeName: 'exa.codeium_common_pb.Media',
+          mimeType: f.type,
+          description: f.name,
+          uri: `file:///brain/new/.user_uploaded/${f.name || idx}`
+        }));
+      },
+      getMediaAttachments: () => currentAttachments,
+      setMediaAttachments: (next) => {
+        currentAttachments = Array.isArray(next) ? next : [];
+      },
+      forgetTrackedUploads: () => {}
+    }
+  };
+  doc.getElementById('antigravity.agentSidePanelInputBox').__reactFiber$test = {
+    memoizedProps: {
+      handleSubmit: async (chunks, media, clearEditor) => {
+        submittedCalls.push({ chunks, media });
+        if (typeof clearEditor === 'function') clearEditor();
+      }
+    },
+    return: { memoizedProps: { inputBoxRef: mockInputBoxRef }, return: null }
+  };
+
+  window.__agProjectCall = async () => ({
+    ok: true,
+    contexts: {},
+    projectMtimes: {},
+    instructions: '',
+    files: [],
+    extraFolders: [],
+    scheduledTasks: []
+  });
+  window.ctx = {
+    config: boot.config,
+    modules: Object.assign({}, boot.modules, { i18n: true, claudeUxProjects: true, claudeUxLongPasteAttach: true }),
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+
+  try {
+    doc.getElementById('ag-claude-projects-nav-btn').click();
+    await new Promise((r) => setTimeout(r, 20));
+    doc.querySelector('[data-ag-proj-id="proj-paste"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const comp = doc.getElementById('ag-pd-composer-input');
+    const sendBtn = doc.querySelector('[data-ag-pd-send]');
+    assert.ok(comp && sendBtn);
+
+    const longLog = `Traceback (most recent call last):\n  File "main.py", line 12\n${'e'.repeat(1020)}`;
+    const firePdPaste = (txt) => {
+      const ev = new window.Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'clipboardData', {
+        value: { files: [], items: [], getData: (t) => (t === 'text/plain' ? txt : '') }
+      });
+      comp.dispatchEvent(ev);
+      return ev;
+    };
+
+    const ev1 = firePdPaste(longLog);
+    assert.equal(ev1.defaultPrevented, true, 'project composer intercepts long text paste');
+    const strip = doc.getElementById('ag-pd-media-strip');
+    const textCard = strip.querySelector('.ag-pd-media-card-text');
+    assert.ok(textCard, 'renders Claude-style TXT snippet card in project media strip');
+    assert.match(textCard.textContent, /TXT/);
+    assert.match(textCard.textContent, /error-log-1\.txt/);
+    assert.equal(sendBtn.disabled, false, 'TXT snippet card enables send button even with empty textarea');
+
+    /* Test Paste inline undo restores into textarea and clears TXT card */
+    const pill = doc.getElementById('ag-paste-attach-pill');
+    assert.ok(pill, 'shows undo pill for project composer');
+    pill.querySelector('[data-ag-paste-inline="1"]').click();
+    assert.equal(strip.querySelectorAll('.ag-pd-media-card-text').length, 0, 'undo removes TXT card');
+    assert.equal(comp.value, longLog, 'undo restores full text into project textarea');
+
+    /* Paste again and submit -> verifies File(text/plain) delegates to inputBoxRef.attachFiles */
+    comp.value = '帮我排查这个栈';
+    comp.dispatchEvent(new window.Event('input', { bubbles: true }));
+    firePdPaste(longLog);
+    assert.equal(strip.querySelectorAll('.ag-pd-media-card-text').length, 1);
+
+    sendBtn.click();
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(attachedFileCalls.length, 1, 'delegates TXT File to native inputBoxRef.attachFiles');
+    assert.equal(attachedFileCalls[0][0].name, 'error-log-1.txt');
+    assert.equal(attachedFileCalls[0][0].type, 'text/plain');
+    assert.equal(submittedCalls.length, 1);
+    assert.equal(submittedCalls[0].media[0].description, 'error-log-1.txt');
+    assert.equal(doc.getElementById('ag-paste-attach-pill'), null, 'submit dismisses undo pill');
+  } finally {
+    window.__agClaudeUxDispose();
+    window.close();
+  }
+});
