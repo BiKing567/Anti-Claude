@@ -2199,9 +2199,13 @@ test('daemon file action helpers enforce credential/OS boundaries and reject bin
     assert.equal(missOpen.ok, false);
     assert.equal(missOpen.error, 'not_found');
 
-    const missVs = daemon.openLocalFileInVsCode(missingPath);
+    const missVs = await daemon.openLocalFileInVsCode(missingPath);
     assert.equal(missVs.ok, false);
     assert.equal(missVs.error, 'not_found');
+
+    const missReveal = await daemon.revealLocalPath(missingPath);
+    assert.equal(missReveal.ok, false);
+    assert.equal(missReveal.error, 'not_found');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -2331,6 +2335,14 @@ test('fileCards: toggle button, scroll close, keyboard nav, thinking exclusion, 
   assert.ok(h.doc.getElementById('ag-file-action-menu'));
   kd('Escape');
   assert.equal(h.doc.getElementById('ag-file-action-menu'), null, 'Escape closes menu');
+
+  /* Near bottom viewport, chevron menu flips cleanly above the button instead of covering it */
+  moreBtn.getBoundingClientRect = () => ({ left: 600, top: 700, right: 630, bottom: 728, width: 30, height: 28 });
+  moreBtn.click();
+  const bottomMenu = h.doc.getElementById('ag-file-action-menu');
+  assert.ok(bottomMenu);
+  assert.ok(parseInt(bottomMenu.style.top, 10) < 700, 'menu flips above button when near viewport bottom');
+  moreBtn.click();
 
   h.cleanups.forEach((fn) => fn());
   h.close();

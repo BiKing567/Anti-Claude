@@ -1592,14 +1592,20 @@
     }
   }
 
-  function positionFloatingMenuAt(el, x, y) {
+  function positionFloatingMenuAt(el, x, y, opts = {}) {
     const vw = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1280;
     const vh = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 800;
     const rect = el.getBoundingClientRect();
     const w = rect.width || 220;
     const h = rect.height || 240;
     const left = Math.max(8, Math.min(x, vw - w - 8));
-    const top = Math.max(8, Math.min(y, vh - h - 8));
+    const anchorTop = typeof opts.anchorTop === 'number' ? opts.anchorTop : y;
+    let top = y;
+    if (y + h + 8 > vh && anchorTop - h - 4 >= 8) {
+      top = anchorTop - h - 4;
+    } else {
+      top = Math.max(8, Math.min(y, vh - h - 8));
+    }
     el.style.left = `${Math.round(left)}px`;
     el.style.top = `${Math.round(top)}px`;
   }
@@ -1773,7 +1779,7 @@
       </button>
     `;
 
-    positionFloatingMenuAt(menu, x, y);
+    positionFloatingMenuAt(menu, x, y, { anchorTop: typeof opts?.anchorTop === 'number' ? opts.anchorTop : y });
     if (!fileActionMenuDocBound) {
       document.addEventListener('mousedown', onTurnFileMenuDocDown, true);
       document.addEventListener('keydown', onTurnFileMenuDocKey, true);
@@ -1830,6 +1836,7 @@
           const rect = moreBtn.getBoundingClientRect();
           openTurnFileActionMenu(row._agFileItem, rect.left, rect.bottom + 4, {
             anchorEl: moreBtn,
+            anchorTop: rect.top,
             rowEl: row,
             fromMoreBtn: true
           });

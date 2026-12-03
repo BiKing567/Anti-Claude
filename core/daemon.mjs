@@ -2798,7 +2798,462 @@ function pickLocalFolderNative() {
   });
 }
 
-function revealLocalPath(rawPath, { openFolderContents = false } = {}) {
+const WIN32_UI_ACTIVATOR_CS = `
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class Win32UiActivator {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT {
+    public int Left, Top, Right, Bottom;
+  }
+
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumThreadWindows(uint dwThreadId, EnumWindowsProc lpfn, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+  public sealed class WinInfo {
+    public long Hwnd;
+    public uint Pid;
+    public string Proc;
+    public string ClassName;
+    public string Title;
+    public int ZOrder;
+  }
+
+  private static bool IsCloaked(IntPtr h) {
+    try {
+      int cloaked = 0;
+      if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+    } catch {}
+    return false;
+  }
+
+  private static string ReadText(IntPtr h) {
+    int len = GetWindowTextLength(h);
+    if (len <= 0) return "";
+    var sb = new StringBuilder(len + 2);
+    GetWindowText(h, sb, sb.Capacity);
+    return sb.ToString();
+  }
+
+  private static string ReadClass(IntPtr h) {
+    var sb = new StringBuilder(256);
+    GetClassName(h, sb, sb.Capacity);
+    return sb.ToString();
+  }
+
+  private static string ReadProcName(uint pid, Dictionary<uint, string> cache) {
+    if (pid == 0) return "";
+    string name;
+    if (cache != null && cache.TryGetValue(pid, out name)) return name;
+    try { name = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); }
+    catch { name = ""; }
+    if (cache != null) cache[pid] = name;
+    return name;
+  }
+
+  private static bool IsIgnoredShellClass(string cls) {
+    return cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" ||
+           cls == "Shell_SecondaryTrayWnd" || cls == "NotifyIconOverflowWindow" ||
+           cls == "TopLevelWindowForOverflowXamlIsland" || cls == "ForegroundStaging";
+  }
+
+  private static bool IsTransientConsoleProc(string proc) {
+    return proc == "cmd" || proc == "conhost" || proc == "powershell" || proc == "pwsh" || proc == "openconsole";
+  }
+
+  public static List<WinInfo> SnapshotTopWindows() {
+    var list = new List<WinInfo>();
+    var procCache = new Dictionary<uint, string>();
+    int z = 0;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (!IsWindowVisible(h)) return true;
+      int ex = GetWindowLong(h, -20);
+      if ((ex & 0x00000080) != 0) return true;
+      RECT rc;
+      if (!GetWindowRect(h, out rc)) return true;
+      if (rc.Right - rc.Left < 120 || rc.Bottom - rc.Top < 70) return true;
+      if (IsCloaked(h)) return true;
+      string cls = ReadClass(h);
+      if (IsIgnoredShellClass(cls)) return true;
+      uint pid = 0;
+      GetWindowThreadProcessId(h, out pid);
+      list.Add(new WinInfo {
+        Hwnd = h.ToInt64(),
+        Pid = pid,
+        Proc = ReadProcName(pid, procCache),
+        ClassName = cls,
+        Title = ReadText(h),
+        ZOrder = z++
+      });
+      return true;
+    }, IntPtr.Zero);
+    return list;
+  }
+
+  public static void GrantForegroundAllowance() {
+    IntPtr fg = GetForegroundWindow();
+    if (fg == IntPtr.Zero) return;
+    uint fgPid = 0;
+    uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
+    uint curThread = GetCurrentThreadId();
+    bool attached = (fgThread != 0 && fgThread != curThread) && AttachThreadInput(curThread, fgThread, true);
+    AllowSetForegroundWindow(-1);
+    if (attached) AttachThreadInput(curThread, fgThread, false);
+  }
+
+  public static void ForceForeground(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return;
+    if (IsIconic(hWnd)) ShowWindow(hWnd, 9);
+    else ShowWindow(hWnd, 5);
+
+    IntPtr fg = GetForegroundWindow();
+    uint fgPid = 0;
+    uint fgThread = (fg != IntPtr.Zero) ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+    uint tPid = 0;
+    uint tThread = GetWindowThreadProcessId(hWnd, out tPid);
+    uint curThread = GetCurrentThreadId();
+
+    bool aFg = (fgThread != 0 && fgThread != curThread) && AttachThreadInput(curThread, fgThread, true);
+    bool aTarget = (tThread != 0 && tThread != curThread && tThread != fgThread) && AttachThreadInput(curThread, tThread, true);
+
+    SetWindowPos(hWnd, new IntPtr(-1), 0, 0, 0, 0, 0x0043);
+    SetWindowPos(hWnd, new IntPtr(-2), 0, 0, 0, 0, 0x0043);
+    BringWindowToTop(hWnd);
+    SetForegroundWindow(hWnd);
+    SetFocus(hWnd);
+
+    if (aTarget) AttachThreadInput(curThread, tThread, false);
+    if (aFg) AttachThreadInput(curThread, fgThread, false);
+  }
+
+  public static IntPtr FindCurrentThreadDialog(IntPtr ownerHwnd) {
+    IntPtr found = IntPtr.Zero;
+    uint tid = GetCurrentThreadId();
+    EnumThreadWindows(tid, delegate(IntPtr h, IntPtr l) {
+      if (h == ownerHwnd || !IsWindowVisible(h)) return true;
+      if (ReadClass(h) == "#32770") {
+        found = h;
+        return false;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  private static bool MatchesHint(string proc, string[] hintProcs) {
+    if (hintProcs == null || hintProcs.Length == 0) return false;
+    foreach (string h in hintProcs) {
+      if (!string.IsNullOrEmpty(h) && proc.IndexOf(h.ToLowerInvariant(), StringComparison.OrdinalIgnoreCase) >= 0) return true;
+    }
+    return false;
+  }
+
+  private static bool IsSelfWindow(WinInfo w, uint fgPid, string fgProc) {
+    if (w.Pid == fgPid && fgPid != 0) return true;
+    if (!string.IsNullOrEmpty(fgProc) && string.Equals(w.Proc, fgProc, StringComparison.OrdinalIgnoreCase)) return true;
+    return false;
+  }
+
+  public static string LaunchAndRaise(string mode, string cmd, string args, string targetPath, string[] hintProcs) {
+    IntPtr fgHwnd = GetForegroundWindow();
+    uint fgPid = 0;
+    if (fgHwnd != IntPtr.Zero) GetWindowThreadProcessId(fgHwnd, out fgPid);
+    string fgProc = ReadProcName(fgPid, null);
+
+    var beforeList = SnapshotTopWindows();
+    var beforeMap = new Dictionary<long, WinInfo>();
+    foreach (var w in beforeList) beforeMap[w.Hwnd] = w;
+
+    GrantForegroundAllowance();
+
+    string effectiveMode = mode ?? "";
+    string[] hints = hintProcs ?? new string[0];
+    try {
+      var psi = new ProcessStartInfo();
+      if (effectiveMode == "default") {
+        psi.FileName = targetPath;
+        psi.UseShellExecute = true;
+        psi.WindowStyle = ProcessWindowStyle.Normal;
+      } else if (effectiveMode == "cmd") {
+        psi.FileName = cmd;
+        psi.Arguments = args ?? "";
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+      } else {
+        psi.FileName = cmd;
+        psi.Arguments = args ?? "";
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = false;
+        psi.WindowStyle = ProcessWindowStyle.Normal;
+      }
+      Process.Start(psi);
+    } catch (Win32Exception wex) {
+      if (effectiveMode == "default" && (wex.NativeErrorCode == 1155 ||
+          wex.Message.IndexOf("No application is associated", StringComparison.OrdinalIgnoreCase) >= 0)) {
+        try {
+          var fallback = new ProcessStartInfo("rundll32.exe", "shell32.dll,OpenAs_RunDLL \"" + (targetPath ?? "").Replace("\"", "") + "\"");
+          fallback.UseShellExecute = false;
+          Process.Start(fallback);
+          hints = new[] { "openwith", "applicationframehost", "rundll32" };
+        } catch (Exception fex) {
+          return "ERR:" + fex.Message;
+        }
+      } else {
+        return "ERR:" + wex.Message;
+      }
+    } catch (Exception ex) {
+      return "ERR:" + ex.Message;
+    }
+
+    string baseName = "";
+    string stem = "";
+    string dirName = "";
+    try {
+      baseName = Path.GetFileName(targetPath ?? "") ?? "";
+      stem = Path.GetFileNameWithoutExtension(targetPath ?? "") ?? "";
+      string parent = Path.GetDirectoryName(targetPath ?? "");
+      if (!string.IsNullOrEmpty(parent)) dirName = Path.GetFileName(parent) ?? "";
+    } catch {}
+
+    IntPtr foundHwnd = IntPtr.Zero;
+    var sw = Stopwatch.StartNew();
+    while (sw.ElapsedMilliseconds < 1800) {
+      Thread.Sleep(60);
+      var nowList = SnapshotTopWindows();
+
+      foreach (var w in nowList) {
+        if (IsSelfWindow(w, fgPid, fgProc) || IsTransientConsoleProc(w.Proc)) continue;
+        if (!beforeMap.ContainsKey(w.Hwnd)) {
+          Thread.Sleep(80);
+          var settledList = SnapshotTopWindows();
+          foreach (var swItem in settledList) {
+            if (IsSelfWindow(swItem, fgPid, fgProc) || IsTransientConsoleProc(swItem.Proc)) continue;
+            if (!beforeMap.ContainsKey(swItem.Hwnd)) {
+              foundHwnd = new IntPtr(swItem.Hwnd);
+              break;
+            }
+          }
+          if (foundHwnd == IntPtr.Zero) foundHwnd = new IntPtr(w.Hwnd);
+          break;
+        }
+      }
+      if (foundHwnd != IntPtr.Zero) break;
+
+      foreach (var w in nowList) {
+        if (IsSelfWindow(w, fgPid, fgProc) || IsTransientConsoleProc(w.Proc)) continue;
+        WinInfo prev;
+        if (beforeMap.TryGetValue(w.Hwnd, out prev) && !string.Equals(prev.Title, w.Title, StringComparison.Ordinal)) {
+          foundHwnd = new IntPtr(w.Hwnd);
+          break;
+        }
+      }
+      if (foundHwnd != IntPtr.Zero) break;
+
+      if (sw.ElapsedMilliseconds >= 300) {
+        string titleHint = (effectiveMode == "explorer-select" && !string.IsNullOrEmpty(dirName)) ? dirName : baseName;
+        foreach (var w in nowList) {
+          if (IsSelfWindow(w, fgPid, fgProc) || IsTransientConsoleProc(w.Proc)) continue;
+          bool procOk = hints.Length == 0 || MatchesHint(w.Proc, hints);
+          bool explorerOk = w.Proc != "explorer" || w.ClassName == "CabinetWClass" || w.ClassName == "ExploreWClass";
+          if (procOk && explorerOk && !string.IsNullOrEmpty(w.Title)) {
+            if ((!string.IsNullOrEmpty(titleHint) && w.Title.IndexOf(titleHint, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                (!string.IsNullOrEmpty(stem) && stem.Length >= 2 && w.Title.IndexOf(stem, StringComparison.OrdinalIgnoreCase) >= 0)) {
+              foundHwnd = new IntPtr(w.Hwnd);
+              break;
+            }
+          }
+        }
+        if (foundHwnd != IntPtr.Zero) break;
+
+        if (hints.Length > 0) {
+          foreach (var w in nowList) {
+            if (IsSelfWindow(w, fgPid, fgProc) || IsTransientConsoleProc(w.Proc)) continue;
+            if (!MatchesHint(w.Proc, hints)) continue;
+            if (w.Proc == "explorer" && w.ClassName != "CabinetWClass" && w.ClassName != "ExploreWClass") continue;
+            foundHwnd = new IntPtr(w.Hwnd);
+            break;
+          }
+          if (foundHwnd != IntPtr.Zero) break;
+        }
+      }
+    }
+
+    if (foundHwnd != IntPtr.Zero) {
+      ForceForeground(foundHwnd);
+      Thread.Sleep(120);
+      if (IsWindow(foundHwnd) && fgHwnd != IntPtr.Zero && GetForegroundWindow() == fgHwnd) {
+        ForceForeground(foundHwnd);
+      }
+      return "OK:" + foundHwnd.ToInt64().ToString();
+    }
+    return "OK:0";
+  }
+}
+`;
+
+function quoteWinArg(s) {
+  const str = String(s || '');
+  if (!str) return '""';
+  if (!/[ \t"]/.test(str)) return str;
+  return `"${str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+function encodeAsciiJson(obj) {
+  return JSON.stringify(obj).replace(/[\u0080-\uffff]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+let win32UiWorkerProc = null;
+let win32UiWorkerBuf = '';
+let win32UiWorkerPending = null;
+let win32UiQueue = Promise.resolve();
+let win32UiExitHooked = false;
+
+function cleanupWin32UiWorker() {
+  if (win32UiWorkerProc) {
+    try {
+      win32UiWorkerProc.kill();
+    } catch {}
+    win32UiWorkerProc = null;
+  }
+  win32UiWorkerBuf = '';
+  if (win32UiWorkerPending) {
+    const { resolve, timer } = win32UiWorkerPending;
+    win32UiWorkerPending = null;
+    clearTimeout(timer);
+    resolve(null);
+  }
+}
+
+function ensureWin32UiWorker() {
+  if (win32UiWorkerProc && win32UiWorkerProc.exitCode === null && !win32UiWorkerProc.killed && win32UiWorkerProc.stdin?.writable) {
+    return win32UiWorkerProc;
+  }
+  cleanupWin32UiWorker();
+  if (!win32UiExitHooked) {
+    win32UiExitHooked = true;
+    process.once('exit', cleanupWin32UiWorker);
+  }
+  const psLoop = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'Add-Type -TypeDefinition $env:ANTI_CLAUDE_WIN32_CS -ErrorAction Stop',
+    'while ($null -ne ($line = [Console]::In.ReadLine())) {',
+    '  $t = $line.Trim()',
+    '  if (-not $t) { continue }',
+    "  if ($t -eq '__EXIT__') { break }",
+    '  try {',
+    '    $req = $t | ConvertFrom-Json',
+    '    $hints = [string[]]@()',
+    '    if ($req.hintProcs) { $hints = [string[]]@($req.hintProcs | ForEach-Object { [string]$_ }) }',
+    '    $res = [Win32UiActivator]::LaunchAndRaise([string]$req.mode, [string]$req.cmd, [string]$req.args, [string]$req.targetPath, $hints)',
+    "    if ($res.StartsWith('OK')) { Write-Output '{\"ok\":true}' }",
+    "    else { ([PSCustomObject]@{ ok = $false; error = $res.Substring(4) } | ConvertTo-Json -Compress) }",
+    '  } catch {',
+    '    ([PSCustomObject]@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)',
+    '  }',
+    '}'
+  ].join('\n');
+  const child = spawn('powershell', ['-NoProfile', '-NoLogo', '-Command', psLoop], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+    env: Object.assign({}, process.env, { ANTI_CLAUDE_WIN32_CS: WIN32_UI_ACTIVATOR_CS })
+  });
+  win32UiWorkerProc = child;
+  win32UiWorkerBuf = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    win32UiWorkerBuf += chunk;
+    let idx;
+    while ((idx = win32UiWorkerBuf.indexOf('\n')) !== -1) {
+      const line = win32UiWorkerBuf.slice(0, idx).trim();
+      win32UiWorkerBuf = win32UiWorkerBuf.slice(idx + 1);
+      if (!line || !win32UiWorkerPending) continue;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const { resolve, timer } = win32UiWorkerPending;
+      win32UiWorkerPending = null;
+      clearTimeout(timer);
+      resolve(parsed);
+    }
+  });
+  child.on('exit', () => {
+    if (win32UiWorkerProc === child) cleanupWin32UiWorker();
+  });
+  child.on('error', () => {
+    if (win32UiWorkerProc === child) cleanupWin32UiWorker();
+  });
+  return child;
+}
+
+function runWin32LaunchAndRaise(spec) {
+  const execTask = () =>
+    new Promise((resolve) => {
+      const proc = ensureWin32UiWorker();
+      if (!proc || !proc.stdin?.writable) return resolve(null);
+      const timer = setTimeout(() => {
+        if (win32UiWorkerPending) {
+          win32UiWorkerPending = null;
+          cleanupWin32UiWorker();
+          resolve(null);
+        }
+      }, 6500);
+      win32UiWorkerPending = { resolve, timer };
+      try {
+        proc.stdin.write(`${encodeAsciiJson(spec)}\n`, 'utf8');
+      } catch {
+        clearTimeout(timer);
+        win32UiWorkerPending = null;
+        cleanupWin32UiWorker();
+        resolve(null);
+      }
+    });
+  const next = win32UiQueue.then(execTask, execTask);
+  win32UiQueue = next.catch(() => null);
+  return next.then((res) => {
+    if (res && typeof res.ok === 'boolean') return res;
+    /* Fallback to direct detached spawn if the Win32 PowerShell worker failed to start */
+    if (spec.mode === 'explorer-select') return spawnDetachedApp('explorer.exe', [`/select,${spec.targetPath}`]);
+    if (spec.mode === 'explorer-dir') return spawnDetachedApp('explorer.exe', [spec.targetPath]);
+    if (spec.mode === 'default') return spawnDetachedApp('cmd.exe', ['/c', 'start', '', spec.targetPath], { windowsHide: true });
+    if (spec.cmd) return spawnDetachedApp(spec.cmd, Array.isArray(spec.fallbackArgs) ? spec.fallbackArgs : [spec.targetPath]);
+    return { ok: false, error: 'win32_launch_failed' };
+  });
+}
+
+export async function revealLocalPath(rawPath, { openFolderContents = false } = {}) {
   if (!rawPath || typeof rawPath !== 'string') return { ok: false, error: 'missing_path' };
   const abs = path.resolve(rawPath);
   const st = fs.statSync(abs, { throwIfNoEntry: false });
@@ -2809,8 +3264,13 @@ function revealLocalPath(rawPath, { openFolderContents = false } = {}) {
     return { ok: true };
   }
   if (process.platform === 'win32') {
-    execFile('explorer', openInside ? [abs] : [`/select,${abs}`], () => {});
-    return { ok: true };
+    return runWin32LaunchAndRaise({
+      mode: openInside ? 'explorer-dir' : 'explorer-select',
+      cmd: 'explorer.exe',
+      args: openInside ? quoteWinArg(abs) : `/select,"${abs.replace(/"/g, '')}"`,
+      targetPath: abs,
+      hintProcs: ['explorer']
+    });
   }
   execFile('xdg-open', [openInside ? abs : path.dirname(abs)], () => {});
   return { ok: true };
@@ -2924,38 +3384,20 @@ export function openLocalFileWithDefault(abs) {
   if (!st) return Promise.resolve({ ok: false, error: 'not_found' });
   if (process.platform === 'win32') {
     if (st.isDirectory()) {
-      return Promise.resolve(spawnDetachedApp('explorer.exe', [abs]));
+      return runWin32LaunchAndRaise({
+        mode: 'explorer-dir',
+        cmd: 'explorer.exe',
+        args: quoteWinArg(abs),
+        targetPath: abs,
+        hintProcs: ['explorer']
+      });
     }
-    return new Promise((resolve) => {
-      let settled = false;
-      const done = (res) => {
-        if (settled) return;
-        settled = true;
-        resolve(res);
-      };
-      const timer = setTimeout(() => done({ ok: true }), 3000);
-      execFile(
-        'powershell',
-        [
-          '-NoProfile',
-          '-Command',
-          'Start-Process -LiteralPath $env:ANTI_CLAUDE_OPEN_TARGET -ErrorAction Stop'
-        ],
-        {
-          env: Object.assign({}, process.env, { ANTI_CLAUDE_OPEN_TARGET: abs }),
-          windowsHide: true,
-          timeout: 8000
-        },
-        (err, _stdout, stderr) => {
-          clearTimeout(timer);
-          if (!err) return done({ ok: true });
-          const msg = `${err?.message || ''}\n${stderr || ''}`;
-          if (/No application is associated|没有与此操作的指定文件关联|1155/i.test(msg)) {
-            return done(spawnDetachedApp('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', abs]));
-          }
-          done({ ok: false, error: String(stderr || err.message || err).trim() || 'open_failed' });
-        }
-      );
+    return runWin32LaunchAndRaise({
+      mode: 'default',
+      cmd: '',
+      args: '',
+      targetPath: abs,
+      hintProcs: []
     });
   }
   if (process.platform === 'darwin') {
@@ -2969,7 +3411,7 @@ export function openLocalFileWithDefault(abs) {
   return Promise.resolve(spawnDetachedApp('xdg-open', [abs]));
 }
 
-export function openLocalFileInVsCode(abs) {
+export async function openLocalFileInVsCode(abs) {
   const st = fs.statSync(abs, { throwIfNoEntry: false });
   if (!st) return { ok: false, error: 'not_found' };
   const vs = findVsCodeCommand();
@@ -2979,10 +3421,28 @@ export function openLocalFileInVsCode(abs) {
     return { ok: true };
   }
   if (vs.kind === 'cmd') {
+    if (process.platform === 'win32') {
+      return runWin32LaunchAndRaise({
+        mode: 'cmd',
+        cmd: 'cmd.exe',
+        args: `/c ${quoteWinArg(vs.cmd)} ${quoteWinArg(abs)}`,
+        targetPath: abs,
+        hintProcs: ['code', 'code - insiders'],
+        fallbackArgs: ['/c', vs.cmd, abs]
+      });
+    }
     execFile('cmd.exe', ['/c', vs.cmd, abs], { windowsHide: true }, () => {});
     return { ok: true };
   }
-  /* Avoid windowsHide:true when spawning GUI binaries like Code.exe on Windows */
+  if (process.platform === 'win32') {
+    return runWin32LaunchAndRaise({
+      mode: 'exe',
+      cmd: vs.cmd,
+      args: quoteWinArg(abs),
+      targetPath: abs,
+      hintProcs: ['code', 'code - insiders']
+    });
+  }
   return spawnDetachedApp(vs.cmd, [abs]);
 }
 
@@ -3007,25 +3467,50 @@ function detectOpenWithApps(abs, isDir) {
   return { ok: true, apps, supportsSystemChooser: process.platform === 'win32' && !isDir };
 }
 
-function openLocalFileWithApp(abs, appId) {
+async function openLocalFileWithApp(abs, appId) {
   if (appId === 'default') return openLocalFileWithDefault(abs);
   if (appId === 'vscode') return openLocalFileInVsCode(abs);
   if (process.platform === 'win32') {
     if (appId === 'notepad') {
-      return spawnDetachedApp('notepad.exe', [abs]);
+      return runWin32LaunchAndRaise({
+        mode: 'exe',
+        cmd: 'notepad.exe',
+        args: quoteWinArg(abs),
+        targetPath: abs,
+        hintProcs: ['notepad']
+      });
     }
     if (appId === 'edge') {
       const edge = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe');
       if (!fs.existsSync(edge)) return { ok: false, error: 'app_not_found' };
-      return spawnDetachedApp(edge, [abs]);
+      return runWin32LaunchAndRaise({
+        mode: 'exe',
+        cmd: edge,
+        args: quoteWinArg(abs),
+        targetPath: abs,
+        hintProcs: ['msedge']
+      });
     }
     if (appId === 'chrome') {
       const chrome = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe');
       if (!fs.existsSync(chrome)) return { ok: false, error: 'app_not_found' };
-      return spawnDetachedApp(chrome, [abs]);
+      return runWin32LaunchAndRaise({
+        mode: 'exe',
+        cmd: chrome,
+        args: quoteWinArg(abs),
+        targetPath: abs,
+        hintProcs: ['chrome']
+      });
     }
     if (appId === 'system-chooser') {
-      return spawnDetachedApp('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', abs]);
+      return runWin32LaunchAndRaise({
+        mode: 'open-with-chooser',
+        cmd: 'rundll32.exe',
+        args: `shell32.dll,OpenAs_RunDLL "${abs.replace(/"/g, '')}"`,
+        targetPath: abs,
+        hintProcs: ['openwith', 'applicationframehost', 'rundll32'],
+        fallbackArgs: ['shell32.dll,OpenAs_RunDLL', abs]
+      });
     }
   } else if (process.platform === 'darwin') {
     if (appId === 'textedit') {
@@ -3069,9 +3554,12 @@ function saveLocalFileAsNative(abs) {
         ? `${safeExt.slice(1).toUpperCase()} (*${safeExt})|*${safeExt}|All Files (*.*)|*.*`
         : 'All Files (*.*)|*.*';
       const ps = [
+        "$ProgressPreference = 'SilentlyContinue'",
         '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        'Add-Type -TypeDefinition $env:ANTI_CLAUDE_WIN32_CS -ErrorAction Stop',
         'Add-Type -AssemblyName System.Windows.Forms',
         'Add-Type -AssemblyName System.Drawing',
+        '[Win32UiActivator]::GrantForegroundAllowance()',
         '$owner = New-Object System.Windows.Forms.Form',
         '$owner.TopMost = $true',
         '$owner.ShowInTaskbar = $false',
@@ -3080,13 +3568,18 @@ function saveLocalFileAsNative(abs) {
         '$owner.Size = New-Object System.Drawing.Size(1, 1)',
         '$owner.Opacity = 0',
         '$owner.Show()',
-        '$owner.Activate()',
+        '[Win32UiActivator]::ForceForeground($owner.Handle)',
+        '$liftState = @{ ticks = 0 }',
+        '$liftTimer = New-Object System.Windows.Forms.Timer',
+        '$liftTimer.Interval = 60',
+        '$liftTimer.Add_Tick({ $liftState.ticks++; $h = [Win32UiActivator]::FindCurrentThreadDialog($owner.Handle); if ($h -ne [IntPtr]::Zero) { [Win32UiActivator]::ForceForeground($h); $liftTimer.Stop() } elseif ($liftState.ticks -ge 30) { $liftTimer.Stop() } })',
+        '$liftTimer.Start()',
         '$dlg = New-Object System.Windows.Forms.SaveFileDialog',
         '$dlg.InitialDirectory = $env:ANTI_CLAUDE_SAVE_DIR',
         '$dlg.FileName = $env:ANTI_CLAUDE_SAVE_NAME',
         '$dlg.Filter = $env:ANTI_CLAUDE_SAVE_FILTER',
         '$dlg.OverwritePrompt = $true',
-        'try { if ($dlg.ShowDialog($owner) -eq "OK") { [Console]::Out.Write($dlg.FileName) } } finally { $owner.Close(); $owner.Dispose() }'
+        'try { if ($dlg.ShowDialog($owner) -eq "OK") { [Console]::Out.Write($dlg.FileName) } } finally { $liftTimer.Dispose(); $owner.Close(); $owner.Dispose() }'
       ].join('; ');
       execFile(
         'powershell',
@@ -3098,7 +3591,8 @@ function saveLocalFileAsNative(abs) {
           env: Object.assign({}, process.env, {
             ANTI_CLAUDE_SAVE_DIR: dirName,
             ANTI_CLAUDE_SAVE_NAME: baseName,
-            ANTI_CLAUDE_SAVE_FILTER: filterStr
+            ANTI_CLAUDE_SAVE_FILTER: filterStr,
+            ANTI_CLAUDE_WIN32_CS: WIN32_UI_ACTIVATOR_CS
           })
         },
         (err, stdout) => {
@@ -3764,7 +4258,7 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
     }
     if (action === 'openSkillsDir') {
       fs.mkdirSync(GLOBAL_SKILLS_DIR, { recursive: true });
-      return { reqId, result: revealLocalPath(GLOBAL_SKILLS_DIR, { openFolderContents: true }) };
+      return { reqId, result: await revealLocalPath(GLOBAL_SKILLS_DIR, { openFolderContents: true }) };
     }
     if (action === 'createLocalSkill') {
       return { reqId, result: createLocalSkill(payload) };
@@ -3775,7 +4269,7 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
     }
     if (action === 'openAgentsDir') {
       fs.mkdirSync(GLOBAL_AGENTS_DIR, { recursive: true });
-      return { reqId, result: revealLocalPath(GLOBAL_AGENTS_DIR, { openFolderContents: true }) };
+      return { reqId, result: await revealLocalPath(GLOBAL_AGENTS_DIR, { openFolderContents: true }) };
     }
     if (action === 'createLocalAgent') {
       return { reqId, result: createLocalAgent(payload) };
@@ -3820,7 +4314,7 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
       if (!authorized) {
         return { reqId, result: { ok: false, error: 'path_outside_project' } };
       }
-      return { reqId, result: revealLocalPath(absTarget, { openFolderContents: Boolean(payload?.openFolder) }) };
+      return { reqId, result: await revealLocalPath(absTarget, { openFolderContents: Boolean(payload?.openFolder) }) };
     }
     if (action === 'statPaths') {
       return { reqId, result: statConversationPaths(payload?.paths) };
@@ -3830,12 +4324,12 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
       const v = resolveValidatedConversationPath(payload?.targetPath);
       if (!v.ok) return { reqId, result: v };
       if (op === 'open') return { reqId, result: await openLocalFileWithDefault(v.abs) };
-      if (op === 'vscode') return { reqId, result: openLocalFileInVsCode(v.abs) };
+      if (op === 'vscode') return { reqId, result: await openLocalFileInVsCode(v.abs) };
       if (op === 'listOpenWith') return { reqId, result: detectOpenWithApps(v.abs, v.st.isDirectory()) };
       if (op === 'openWithApp') return { reqId, result: await openLocalFileWithApp(v.abs, String(payload?.appId || '')) };
       if (op === 'saveAs') return { reqId, result: await saveLocalFileAsNative(v.abs) };
       if (op === 'readContent') return { reqId, result: readConversationFileContent(v.abs) };
-      if (op === 'reveal') return { reqId, result: revealLocalPath(v.abs, { openFolderContents: false }) };
+      if (op === 'reveal') return { reqId, result: await revealLocalPath(v.abs, { openFolderContents: false }) };
       return { reqId, result: { ok: false, error: `unknown_file_op:${op}` } };
     }
     return { reqId, result: { ok: false, error: `unknown_action:${action}` } };
