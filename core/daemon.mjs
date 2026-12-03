@@ -97,6 +97,7 @@ const ALLOWED_UI_MODULE_KEYS = new Set([
   'claudeUxHideSidebarProjects',
   'claudeUxCustomizations',
   'claudeUxCodeFold',
+  'claudeUxFileReveal',
   'claudeUxOverviewPanel'
 ]);
 const VALID_CJK_SCALES = new Set(['94.5', '95', '100']);
@@ -2784,21 +2785,48 @@ function pickLocalFolderNative() {
   });
 }
 
-function revealLocalPath(rawPath, { openFolderContents = false } = {}) {
+export function revealLocalPath(
+  rawPath,
+  { openFolderContents = false, fallbackToParent = false, execRunner = execFile, platform = process.platform } = {}
+) {
   if (!rawPath || typeof rawPath !== 'string') return { ok: false, error: 'missing_path' };
-  const abs = path.resolve(rawPath);
+  const trimmed = rawPath.trim();
+  if (!trimmed) return { ok: false, error: 'missing_path' };
+  const cleaned = fromFileUriSafe(trimmed) || path.resolve(trimmed);
+  const abs = path.resolve(cleaned);
   const st = fs.statSync(abs, { throwIfNoEntry: false });
-  if (!st) return { ok: false, error: 'not_found' };
+  if (!st) {
+    if (fallbackToParent) {
+      const parentDir = path.dirname(abs);
+      if (parentDir && parentDir !== abs) {
+        const pst = fs.statSync(parentDir, { throwIfNoEntry: false });
+        if (pst && pst.isDirectory()) {
+          if (platform === 'darwin') {
+            execRunner('open', [parentDir], () => {});
+            return { ok: true, openedParent: true };
+          }
+          if (platform === 'win32') {
+            execRunner('explorer', [parentDir.replace(/\//g, '\\')], () => {});
+            return { ok: true, openedParent: true };
+          }
+          execRunner('xdg-open', [parentDir], () => {});
+          return { ok: true, openedParent: true };
+        }
+      }
+    }
+    return { ok: false, error: 'not_found' };
+  }
   const openInside = openFolderContents && st.isDirectory();
-  if (process.platform === 'darwin') {
-    execFile('open', openInside ? [abs] : ['-R', abs], () => {});
+  if (platform === 'darwin') {
+    execRunner('open', openInside ? [abs] : ['-R', abs], () => {});
     return { ok: true };
   }
-  if (process.platform === 'win32') {
-    execFile('explorer', openInside ? [abs] : [`/select,${abs}`], () => {});
+  if (platform === 'win32') {
+    const winAbs = abs.replace(/\//g, '\\');
+    execRunner('explorer', openInside ? [winAbs] : [`/select,${winAbs}`], () => {});
     return { ok: true };
   }
-  execFile('xdg-open', [openInside ? abs : path.dirname(abs)], () => {});
+  execRunner('xdg-open', [openInside ? abs : path.dirname(abs)], () => {});
   return { ok: true };
 }
 
@@ -3337,7 +3365,7 @@ function getSafePluginDocRoots(configDir = path.join(HOME, '.gemini', 'config'))
   return roots;
 }
 
-async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
+export async function handleProjectRpcRequest(rawPayload, callerEntry = null, rpcOpts = {}) {
   let req;
   try {
     req = JSON.parse(String(rawPayload || '{}'));
@@ -3441,17 +3469,23 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
     if (action === 'revealFile') {
       const rawTarget = typeof payload?.targetPath === 'string' ? payload.targetPath.trim() : '';
       if (!rawTarget) return { reqId, result: { ok: false, error: 'missing_path' } };
-      const absTarget = path.resolve(rawTarget);
+      const absTarget = fromFileUriSafe(rawTarget) || path.resolve(rawTarget);
       const explicitProj = resolveLocalProjectDir(payload?.dirPath);
       const globalAgentsFiles = [
         path.join(HOME, '.gemini', 'AGENTS.md'),
         ...discoverWslGeminiDirs().map((g) => path.join(g, 'AGENTS.md'))
       ];
       const builtinRootDir = path.join(HOME, '.gemini', 'antigravity', 'builtin');
+      const brainRootDir = path.join(HOME, '.gemini', 'antigravity', 'brain');
       const wslRoots = [];
       for (const g of discoverWslGeminiDirs()) {
         const cfg = path.join(g, 'config');
-        wslRoots.push(path.join(cfg, 'skills'), path.join(cfg, 'agents'), path.join(g, 'antigravity', 'builtin'));
+        wslRoots.push(
+          path.join(cfg, 'skills'),
+          path.join(cfg, 'agents'),
+          path.join(g, 'antigravity', 'builtin'),
+          path.join(g, 'antigravity', 'brain')
+        );
         wslRoots.push(...getSafePluginDocRoots(cfg));
       }
       const allowedRoots = [
@@ -3460,6 +3494,7 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
         GLOBAL_SKILLS_DIR,
         GLOBAL_AGENTS_DIR,
         builtinRootDir,
+        brainRootDir,
         ...getSafePluginDocRoots(),
         ...wslRoots
       ];
@@ -3470,7 +3505,13 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
       if (!authorized) {
         return { reqId, result: { ok: false, error: 'path_outside_project' } };
       }
-      return { reqId, result: revealLocalPath(absTarget, { openFolderContents: Boolean(payload?.openFolder) }) };
+      const revealOpts = {
+        openFolderContents: Boolean(payload?.openFolder),
+        fallbackToParent: Boolean(payload?.fallbackToParent)
+      };
+      if (typeof rpcOpts?.execRunner === 'function') revealOpts.execRunner = rpcOpts.execRunner;
+      if (typeof rpcOpts?.platform === 'string') revealOpts.platform = rpcOpts.platform;
+      return { reqId, result: revealLocalPath(absTarget, revealOpts) };
     }
     return { reqId, result: { ok: false, error: `unknown_action:${action}` } };
   } catch (err) {

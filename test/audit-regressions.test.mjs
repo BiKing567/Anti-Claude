@@ -5860,3 +5860,97 @@ test('[Sidebar Unified Mode] scrolled-down virtual slice with sticky Conversatio
     window.close();
   }
 });
+
+test('[claudeUxFileReveal] daemon revealFile accepts file:// URIs, authorizes brain artifacts, falls back to parent for deleted files, and blocks outside paths', async () => {
+  const daemon = await import(pathToFileURL(path.join(REPO, 'core', 'daemon.mjs')).href);
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-reveal-proj-'));
+  const subDir = path.join(tmpProj, 'src');
+  fs.mkdirSync(subDir, { recursive: true });
+  const liveFile = path.join(subDir, 'demo.ts');
+  fs.writeFileSync(liveFile, 'export const ok = 1;\n', 'utf8');
+  const deletedFile = path.join(subDir, 'removed.ts');
+  const outsideFile = path.join(os.tmpdir(), 'ac-reveal-outside-unauthorized.txt');
+
+  const execCalls = [];
+  const fakeExec = (cmd, args) => {
+    execCalls.push({ cmd, args });
+  };
+
+  try {
+    /* 1. Existing file passed as file:// URI -> macOS open -R & Windows explorer /select,<path> */
+    const rMac = await daemon.handleProjectRpcRequest(
+      JSON.stringify({
+        reqId: 'r-mac',
+        action: 'revealFile',
+        payload: { targetPath: pathToFileURL(liveFile).href, dirPath: tmpProj }
+      }),
+      null,
+      { execRunner: fakeExec, platform: 'darwin' }
+    );
+    assert.equal(rMac.result.ok, true);
+    assert.equal(execCalls[0].cmd, 'open');
+    assert.deepEqual(execCalls[0].args, ['-R', path.resolve(liveFile)]);
+
+    const rWin = await daemon.handleProjectRpcRequest(
+      JSON.stringify({
+        reqId: 'r-win',
+        action: 'revealFile',
+        payload: { targetPath: liveFile, dirPath: tmpProj }
+      }),
+      null,
+      { execRunner: fakeExec, platform: 'win32' }
+    );
+    assert.equal(rWin.result.ok, true);
+    assert.equal(execCalls[1].cmd, 'explorer');
+    assert.deepEqual(execCalls[1].args, [`/select,${path.resolve(liveFile).replace(/\//g, '\\')}`]);
+
+    /* 2. Deleted file with fallbackToParent: true -> opens containing directory */
+    const rDel = await daemon.handleProjectRpcRequest(
+      JSON.stringify({
+        reqId: 'r-del',
+        action: 'revealFile',
+        payload: { targetPath: deletedFile, dirPath: tmpProj, fallbackToParent: true }
+      }),
+      null,
+      { execRunner: fakeExec, platform: 'darwin' }
+    );
+    assert.equal(rDel.result.ok, true);
+    assert.equal(rDel.result.openedParent, true);
+    assert.equal(execCalls[2].cmd, 'open');
+    assert.deepEqual(execCalls[2].args, [path.resolve(subDir)]);
+
+    /* 3. Artifact path under ~/.gemini/antigravity/brain is authorized (fails with not_found rather than path_outside_project) */
+    const brainPath = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', '__ac_test_nonexistent__', 'plan.md');
+    const rBrain = await daemon.handleProjectRpcRequest(
+      JSON.stringify({
+        reqId: 'r-brain',
+        action: 'revealFile',
+        payload: { targetPath: brainPath, dirPath: tmpProj }
+      }),
+      null,
+      { execRunner: fakeExec, platform: 'darwin' }
+    );
+    assert.equal(rBrain.result.ok, false);
+    assert.equal(rBrain.result.error, 'not_found', 'brain artifact path passes authorization');
+
+    /* 4. Unauthorized path outside project/brain/skills is rejected */
+    const rOut = await daemon.handleProjectRpcRequest(
+      JSON.stringify({
+        reqId: 'r-out',
+        action: 'revealFile',
+        payload: { targetPath: outsideFile, dirPath: tmpProj }
+      }),
+      null,
+      { execRunner: fakeExec, platform: 'darwin' }
+    );
+    assert.equal(rOut.result.ok, false);
+    assert.equal(rOut.result.error, 'path_outside_project');
+
+    /* 5. ALLOWED_UI_MODULE_KEYS persists claudeUxFileReveal via saveUiPrefs */
+    const prefRes = daemon.saveUiPrefs({ modules: { claudeUxFileReveal: false }, updatedAt: Date.now() + 100 });
+    assert.equal(prefRes.ok, true);
+    assert.equal(prefRes.modules.claudeUxFileReveal, false);
+  } finally {
+    fs.rmSync(tmpProj, { recursive: true, force: true });
+  }
+});
