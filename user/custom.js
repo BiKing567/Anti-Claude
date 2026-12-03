@@ -1283,6 +1283,36 @@
     return '';
   }
 
+  function isInsideThinkingOrHiddenBlock(el, scanRoot) {
+    if (!el || !el.closest) return false;
+    if (
+      el.closest(
+        '[data-ag-proc-hidden="true"], [data-testid="worked-for-collapsible"], [data-testid="tool-group-collapsible"], [data-testid="thinking-collapsible-trigger"], [data-testid="changed-files-card"]'
+      )
+    ) {
+      return true;
+    }
+    for (let cur = el; cur && cur !== scanRoot && cur.parentElement; cur = cur.parentElement) {
+      const prev = cur.previousElementSibling;
+      if (
+        prev &&
+        prev.matches &&
+        (prev.matches('[data-testid="thinking-collapsible-trigger"]') ||
+          prev.querySelector(':scope > [data-testid="thinking-collapsible-trigger"]'))
+      ) {
+        return true;
+      }
+      const parent = cur.parentElement;
+      if (parent && parent !== scanRoot) {
+        const trig = parent.querySelector(':scope > [data-testid="thinking-collapsible-trigger"]');
+        if (trig && trig !== cur && trig.nextElementSibling === cur && !cur.querySelector('[data-testid="planner-response-text"]')) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function collectTurnFileItems(turnEl, layout) {
     const byKey = new Map();
     const order = [];
@@ -1330,10 +1360,11 @@
       }
     }
 
-    /* 2. Local file/folder links in the final answer block */
+    /* 2. Local file/folder links in the final answer block (excluding collapsed/thinking regions) */
     const scanRoot = layout?.finalEl || layout?.body;
     if (scanRoot) {
       for (const el of scanRoot.querySelectorAll('bdi.context-scope-mention, a[href^="file:"]')) {
+        if (isInsideThinkingOrHiddenBlock(el, scanRoot)) continue;
         const href = extractFileHrefFromElement(el);
         if (href) addItem(href, { edited: false });
       }
@@ -1454,6 +1485,11 @@
       .catch(() => {});
   }
 
+  function clearActiveTurnFileRowState() {
+    document.querySelectorAll('.ag-tf-row[data-ag-tf-active="1"]').forEach((el) => el.removeAttribute('data-ag-tf-active'));
+    document.querySelectorAll('.ag-tf-more-btn[aria-expanded="true"]').forEach((el) => el.removeAttribute('aria-expanded'));
+  }
+
   function closeTurnFileOpenWithSub() {
     clearTimeout(fileOpenWithHoverTimer);
     fileOpenWithHoverTimer = 0;
@@ -1463,12 +1499,14 @@
 
   function closeTurnFileMenu() {
     fileActionMenuState = null;
+    clearActiveTurnFileRowState();
     closeTurnFileOpenWithSub();
     const menu = document.getElementById('ag-file-action-menu');
     if (menu) menu.remove();
     if (fileActionMenuDocBound) {
       document.removeEventListener('mousedown', onTurnFileMenuDocDown, true);
       document.removeEventListener('keydown', onTurnFileMenuDocKey, true);
+      document.removeEventListener('scroll', onTurnFileMenuScroll, true);
       window.removeEventListener('resize', closeTurnFileMenu);
       fileActionMenuDocBound = false;
     }
@@ -1480,11 +1518,77 @@
     closeTurnFileMenu();
   }
 
+  function onTurnFileMenuScroll(ev) {
+    const t = ev && ev.target;
+    if (t && t.closest && t.closest('#ag-file-action-menu, #ag-file-openwith-sub')) return;
+    closeTurnFileMenu();
+  }
+
+  function stepFloatingMenuActive(container, delta) {
+    if (!container) return null;
+    const items = Array.from(container.querySelectorAll('.ag-fm-item:not(:disabled)'));
+    if (!items.length) return null;
+    const curIdx = items.findIndex((el) => el.getAttribute('data-active') === '1');
+    const nextIdx =
+      curIdx === -1
+        ? delta > 0
+          ? 0
+          : items.length - 1
+        : (curIdx + delta + items.length) % items.length;
+    items.forEach((el, idx) => {
+      if (idx === nextIdx) el.setAttribute('data-active', '1');
+      else el.removeAttribute('data-active');
+    });
+    return items[nextIdx];
+  }
+
   function onTurnFileMenuDocKey(ev) {
-    if (ev && ev.key === 'Escape') {
+    if (!ev) return;
+    const menu = document.getElementById('ag-file-action-menu');
+    if (!menu) return;
+    if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
       closeTurnFileMenu();
+      return;
+    }
+    const sub = document.getElementById('ag-file-openwith-sub');
+    const inSub = Boolean(sub && sub.querySelector('.ag-fm-item[data-active="1"]'));
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const chosen = stepFloatingMenuActive(inSub ? sub : menu, ev.key === 'ArrowDown' ? 1 : -1);
+      if (!inSub && chosen && chosen.getAttribute('data-ag-fm-act') !== 'openWith') {
+        closeTurnFileOpenWithSub();
+      }
+      return;
+    }
+    if (ev.key === 'ArrowRight' && !inSub) {
+      const activeBtn = menu.querySelector('.ag-fm-item[data-active="1"]:not(:disabled)');
+      if (activeBtn && activeBtn.getAttribute('data-ag-fm-act') === 'openWith') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        renderTurnFileOpenWithSubmenu(activeBtn, fileActionMenuState?.item, true);
+      }
+      return;
+    }
+    if (ev.key === 'ArrowLeft' && inSub) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeTurnFileOpenWithSub();
+      return;
+    }
+    if (ev.key === 'Enter') {
+      const container = inSub ? sub : menu;
+      const activeBtn = container.querySelector('.ag-fm-item[data-active="1"]:not(:disabled)');
+      if (!activeBtn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!inSub && activeBtn.getAttribute('data-ag-fm-act') === 'openWith') {
+        renderTurnFileOpenWithSubmenu(activeBtn, fileActionMenuState?.item, true);
+      } else {
+        activeBtn.click();
+      }
     }
   }
 
@@ -1500,7 +1604,7 @@
     el.style.top = `${Math.round(top)}px`;
   }
 
-  function renderTurnFileOpenWithSubmenu(anchorItemEl, item) {
+  function renderTurnFileOpenWithSubmenu(anchorItemEl, item, focusFirst = false) {
     if (!anchorItemEl || !item) return;
     const renderApps = (apps, supportsChooser) => {
       if (disposed || !fileActionMenuState || fileActionMenuState.item.key !== item.key) return;
@@ -1518,6 +1622,11 @@
           const appId = btn.getAttribute('data-ag-ow-app');
           closeTurnFileMenu();
           runTurnFileMenuOp('openWithApp', item, { appId });
+        });
+        sub.addEventListener('mouseover', (ev) => {
+          const btn = ev.target && ev.target.closest && ev.target.closest('.ag-fm-item');
+          sub.querySelectorAll('.ag-fm-item[data-active="1"]').forEach((el) => el.removeAttribute('data-active'));
+          if (btn && !btn.disabled) btn.setAttribute('data-active', '1');
         });
         document.body.appendChild(sub);
       }
@@ -1543,6 +1652,10 @@
         );
       }
       sub.innerHTML = rows.join('');
+      if (focusFirst) {
+        const firstEnabled = sub.querySelector('.ag-fm-item:not(:disabled)');
+        if (firstEnabled) firstEnabled.setAttribute('data-active', '1');
+      }
       const r = anchorItemEl.getBoundingClientRect();
       const vw = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1280;
       const subW = sub.getBoundingClientRect().width || 212;
@@ -1562,11 +1675,21 @@
       .catch(() => {});
   }
 
-  function openTurnFileActionMenu(item, x, y) {
+  function openTurnFileActionMenu(item, x, y, opts = {}) {
     if (!item || !item.path) return;
     closeRecentRowMenu();
     closeProjectActionMenu();
-    fileActionMenuState = { item };
+    clearActiveTurnFileRowState();
+    const anchorEl = opts && opts.anchorEl ? opts.anchorEl : null;
+    const rowEl = opts && opts.rowEl ? opts.rowEl : null;
+    if (rowEl && rowEl.setAttribute) rowEl.setAttribute('data-ag-tf-active', '1');
+    if (anchorEl && anchorEl.setAttribute) anchorEl.setAttribute('aria-expanded', 'true');
+    fileActionMenuState = {
+      item,
+      anchorEl,
+      rowEl,
+      fromMoreBtn: Boolean(opts && opts.fromMoreBtn)
+    };
     closeTurnFileOpenWithSub();
     const cached = turnFileStatCache.get(item.key);
     const exists = cached ? cached.exists !== false : true;
@@ -1601,7 +1724,11 @@
       });
       menu.addEventListener('mouseover', (ev) => {
         const btn = ev.target && ev.target.closest && ev.target.closest('[data-ag-fm-act]');
+        menu.querySelectorAll('.ag-fm-item[data-active="1"]').forEach((el) => el.removeAttribute('data-active'));
+        const sub = document.getElementById('ag-file-openwith-sub');
+        if (sub) sub.querySelectorAll('.ag-fm-item[data-active="1"]').forEach((el) => el.removeAttribute('data-active'));
         if (!btn || !fileActionMenuState) return;
+        if (!btn.disabled) btn.setAttribute('data-active', '1');
         const act = btn.getAttribute('data-ag-fm-act');
         if (act === 'openWith' && !btn.disabled) {
           clearTimeout(fileOpenWithHoverTimer);
@@ -1650,6 +1777,7 @@
     if (!fileActionMenuDocBound) {
       document.addEventListener('mousedown', onTurnFileMenuDocDown, true);
       document.addEventListener('keydown', onTurnFileMenuDocKey, true);
+      document.addEventListener('scroll', onTurnFileMenuScroll, true);
       window.addEventListener('resize', closeTurnFileMenu);
       fileActionMenuDocBound = true;
     }
@@ -1690,8 +1818,21 @@
         if (moreBtn) {
           ev.preventDefault();
           ev.stopPropagation();
+          const menuOpenForRow =
+            fileActionMenuState &&
+            fileActionMenuState.fromMoreBtn &&
+            document.getElementById('ag-file-action-menu') &&
+            (fileActionMenuState.anchorEl === moreBtn || fileActionMenuState.item.key === row._agFileItem.key);
+          if (menuOpenForRow) {
+            closeTurnFileMenu();
+            return;
+          }
           const rect = moreBtn.getBoundingClientRect();
-          openTurnFileActionMenu(row._agFileItem, rect.left, rect.bottom + 4);
+          openTurnFileActionMenu(row._agFileItem, rect.left, rect.bottom + 4, {
+            anchorEl: moreBtn,
+            rowEl: row,
+            fromMoreBtn: true
+          });
         } else if (openBtn) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -1797,6 +1938,25 @@
       if (turnEl && turnEl._agTurnFileMap && txt && !/\s/.test(txt)) {
         const hit = turnEl._agTurnFileMap.get(normalizeFilePathKey(txt)) || turnEl._agTurnFileMap.get(fileBaseName(txt).toLowerCase());
         if (hit) return hit;
+      }
+    }
+    const diffCard = el.closest('[data-testid="changed-files-card"]');
+    if (diffCard) {
+      const turnEl = diffCard.closest('[data-testid="agent-response"]');
+      const fileMap = turnEl && turnEl._agTurnFileMap;
+      if (fileMap) {
+        for (let cur = el, d = 0; cur && cur !== diffCard && d < 5; d++, cur = cur.parentElement) {
+          const raw = (cur.getAttribute && (cur.getAttribute('title') || cur.getAttribute('data-path'))) || '';
+          if (raw) {
+            const hitRaw = fileMap.get(normalizeFilePathKey(raw)) || fileMap.get(fileBaseName(raw).toLowerCase());
+            if (hitRaw) return hitRaw;
+          }
+          const txt = (cur.textContent || '').trim();
+          if (txt && txt.length <= 260 && !/[\r\n]/.test(txt)) {
+            const hitTxt = fileMap.get(normalizeFilePathKey(txt)) || fileMap.get(fileBaseName(txt).toLowerCase());
+            if (hitTxt) return hitTxt;
+          }
+        }
       }
     }
     return null;
@@ -16522,6 +16682,7 @@
     document.removeEventListener('click', onModelTriggerSwallowMouseClick, true);
     document.removeEventListener('keydown', onModelPopoverKeyDown, true);
     document.removeEventListener('contextmenu', onNativeContextMenuCapture, true);
+    document.removeEventListener('contextmenu', onFileMentionContextMenuCapture, true);
     document.removeEventListener('click', onRevertButtonClick, true);
     document.removeEventListener('keydown', onInlineEditDocKeyDown, true);
     document.removeEventListener('mouseenter', onMetricsPillMouseEnter, true);
@@ -16602,7 +16763,7 @@
     }
     document
       .querySelectorAll(
-        '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
+        '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-files-card, #ag-file-action-menu, #ag-file-openwith-sub, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
       )
       .forEach((el) => el.remove());
     document

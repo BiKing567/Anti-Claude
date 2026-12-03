@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -2908,31 +2908,70 @@ export function statConversationPaths(rawPaths) {
   };
 }
 
-function openLocalFileWithDefault(abs) {
-  const st = fs.statSync(abs, { throwIfNoEntry: false });
-  if (!st) return { ok: false, error: 'not_found' };
-  if (process.platform === 'win32') {
-    if (st.isDirectory()) {
-      execFile('explorer.exe', [abs], () => {});
-      return { ok: true };
-    }
-    execFile(
-      'powershell',
-      ['-NoProfile', '-Command', 'Start-Process -LiteralPath $env:ANTI_CLAUDE_OPEN_TARGET'],
-      { env: Object.assign({}, process.env, { ANTI_CLAUDE_OPEN_TARGET: abs }), windowsHide: true },
-      () => {}
-    );
+function spawnDetachedApp(cmd, args, opts = {}) {
+  try {
+    const child = spawn(cmd, args, Object.assign({ detached: true, stdio: 'ignore' }, opts));
+    child.on('error', () => {});
+    child.unref();
     return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
   }
-  if (process.platform === 'darwin') {
-    execFile('open', [abs], () => {});
-    return { ok: true };
-  }
-  execFile('xdg-open', [abs], () => {});
-  return { ok: true };
 }
 
-function openLocalFileInVsCode(abs) {
+export function openLocalFileWithDefault(abs) {
+  const st = fs.statSync(abs, { throwIfNoEntry: false });
+  if (!st) return Promise.resolve({ ok: false, error: 'not_found' });
+  if (process.platform === 'win32') {
+    if (st.isDirectory()) {
+      return Promise.resolve(spawnDetachedApp('explorer.exe', [abs]));
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+      const timer = setTimeout(() => done({ ok: true }), 3000);
+      execFile(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          'Start-Process -LiteralPath $env:ANTI_CLAUDE_OPEN_TARGET -ErrorAction Stop'
+        ],
+        {
+          env: Object.assign({}, process.env, { ANTI_CLAUDE_OPEN_TARGET: abs }),
+          windowsHide: true,
+          timeout: 8000
+        },
+        (err, _stdout, stderr) => {
+          clearTimeout(timer);
+          if (!err) return done({ ok: true });
+          const msg = `${err?.message || ''}\n${stderr || ''}`;
+          if (/No application is associated|没有与此操作的指定文件关联|1155/i.test(msg)) {
+            return done(spawnDetachedApp('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', abs]));
+          }
+          done({ ok: false, error: String(stderr || err.message || err).trim() || 'open_failed' });
+        }
+      );
+    });
+  }
+  if (process.platform === 'darwin') {
+    return new Promise((resolve) => {
+      execFile('open', [abs], { timeout: 5000 }, (err, _stdout, stderr) => {
+        if (!err) return resolve({ ok: true });
+        resolve({ ok: false, error: String(stderr || err.message || err).trim() || 'open_failed' });
+      });
+    });
+  }
+  return Promise.resolve(spawnDetachedApp('xdg-open', [abs]));
+}
+
+export function openLocalFileInVsCode(abs) {
+  const st = fs.statSync(abs, { throwIfNoEntry: false });
+  if (!st) return { ok: false, error: 'not_found' };
   const vs = findVsCodeCommand();
   if (!vs) return { ok: false, error: 'vscode_not_found' };
   if (vs.kind === 'mac-app') {
@@ -2943,8 +2982,8 @@ function openLocalFileInVsCode(abs) {
     execFile('cmd.exe', ['/c', vs.cmd, abs], { windowsHide: true }, () => {});
     return { ok: true };
   }
-  execFile(vs.cmd, [abs], { windowsHide: true }, () => {});
-  return { ok: true };
+  /* Avoid windowsHide:true when spawning GUI binaries like Code.exe on Windows */
+  return spawnDetachedApp(vs.cmd, [abs]);
 }
 
 function detectOpenWithApps(abs, isDir) {
@@ -2973,24 +3012,20 @@ function openLocalFileWithApp(abs, appId) {
   if (appId === 'vscode') return openLocalFileInVsCode(abs);
   if (process.platform === 'win32') {
     if (appId === 'notepad') {
-      execFile('notepad.exe', [abs], () => {});
-      return { ok: true };
+      return spawnDetachedApp('notepad.exe', [abs]);
     }
     if (appId === 'edge') {
       const edge = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe');
       if (!fs.existsSync(edge)) return { ok: false, error: 'app_not_found' };
-      execFile(edge, [abs], () => {});
-      return { ok: true };
+      return spawnDetachedApp(edge, [abs]);
     }
     if (appId === 'chrome') {
       const chrome = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe');
       if (!fs.existsSync(chrome)) return { ok: false, error: 'app_not_found' };
-      execFile(chrome, [abs], () => {});
-      return { ok: true };
+      return spawnDetachedApp(chrome, [abs]);
     }
     if (appId === 'system-chooser') {
-      execFile('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', abs], () => {});
-      return { ok: true };
+      return spawnDetachedApp('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', abs]);
     }
   } else if (process.platform === 'darwin') {
     if (appId === 'textedit') {
@@ -3029,18 +3064,29 @@ function saveLocalFileAsNative(abs) {
     };
 
     if (process.platform === 'win32') {
-      const filterStr = ext
-        ? `${ext.slice(1).toUpperCase()} (*${ext})|*${ext}|All Files (*.*)|*.*`
+      const safeExt = ext.replace(/[|;\r\n]/g, '');
+      const filterStr = safeExt
+        ? `${safeExt.slice(1).toUpperCase()} (*${safeExt})|*${safeExt}|All Files (*.*)|*.*`
         : 'All Files (*.*)|*.*';
       const ps = [
         '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
         'Add-Type -AssemblyName System.Windows.Forms',
+        'Add-Type -AssemblyName System.Drawing',
+        '$owner = New-Object System.Windows.Forms.Form',
+        '$owner.TopMost = $true',
+        '$owner.ShowInTaskbar = $false',
+        '$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None',
+        '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen',
+        '$owner.Size = New-Object System.Drawing.Size(1, 1)',
+        '$owner.Opacity = 0',
+        '$owner.Show()',
+        '$owner.Activate()',
         '$dlg = New-Object System.Windows.Forms.SaveFileDialog',
         '$dlg.InitialDirectory = $env:ANTI_CLAUDE_SAVE_DIR',
         '$dlg.FileName = $env:ANTI_CLAUDE_SAVE_NAME',
         '$dlg.Filter = $env:ANTI_CLAUDE_SAVE_FILTER',
         '$dlg.OverwritePrompt = $true',
-        'if ($dlg.ShowDialog() -eq "OK") { [Console]::Out.Write($dlg.FileName) }'
+        'try { if ($dlg.ShowDialog($owner) -eq "OK") { [Console]::Out.Write($dlg.FileName) } } finally { $owner.Close(); $owner.Dispose() }'
       ].join('; ');
       execFile(
         'powershell',
@@ -3048,6 +3094,7 @@ function saveLocalFileAsNative(abs) {
         {
           encoding: 'utf8',
           timeout: 120000,
+          windowsHide: true,
           env: Object.assign({}, process.env, {
             ANTI_CLAUDE_SAVE_DIR: dirName,
             ANTI_CLAUDE_SAVE_NAME: baseName,
@@ -3782,10 +3829,10 @@ async function handleProjectRpcRequest(rawPayload, callerEntry = null) {
       const op = typeof payload?.op === 'string' ? payload.op.trim() : '';
       const v = resolveValidatedConversationPath(payload?.targetPath);
       if (!v.ok) return { reqId, result: v };
-      if (op === 'open') return { reqId, result: openLocalFileWithDefault(v.abs) };
+      if (op === 'open') return { reqId, result: await openLocalFileWithDefault(v.abs) };
       if (op === 'vscode') return { reqId, result: openLocalFileInVsCode(v.abs) };
       if (op === 'listOpenWith') return { reqId, result: detectOpenWithApps(v.abs, v.st.isDirectory()) };
-      if (op === 'openWithApp') return { reqId, result: openLocalFileWithApp(v.abs, String(payload?.appId || '')) };
+      if (op === 'openWithApp') return { reqId, result: await openLocalFileWithApp(v.abs, String(payload?.appId || '')) };
       if (op === 'saveAs') return { reqId, result: await saveLocalFileAsNative(v.abs) };
       if (op === 'readContent') return { reqId, result: readConversationFileContent(v.abs) };
       if (op === 'reveal') return { reqId, result: revealLocalPath(v.abs, { openFolderContents: false }) };

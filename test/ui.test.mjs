@@ -2193,7 +2193,145 @@ test('daemon file action helpers enforce credential/OS boundaries and reject bin
     const binRes = daemon.readConversationFileContent(binFile);
     assert.equal(binRes.ok, false);
     assert.equal(binRes.error, 'binary_file');
+
+    const missingPath = path.join(tmpDir, 'does-not-exist.txt');
+    const missOpen = await daemon.openLocalFileWithDefault(missingPath);
+    assert.equal(missOpen.ok, false);
+    assert.equal(missOpen.error, 'not_found');
+
+    const missVs = daemon.openLocalFileInVsCode(missingPath);
+    assert.equal(missVs.ok, false);
+    assert.equal(missVs.error, 'not_found');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('fileCards: toggle button, scroll close, keyboard nav, thinking exclusion, and expanded review right-click', { skip }, async () => {
+  const html = `
+    <section>
+      <div class="chat-scroll-pane">
+        <div data-testid="agent-response">
+          <h6 class="sr-only">Agent responded</h6>
+          <div>
+            <div class="thinking-wrap">
+              <button data-testid="thinking-collapsible-trigger">Thought for 1s</button>
+              <div class="thinking-body">
+                Checking <a href="file:///tmp/demo/thought-only.log">thought-only.log</a> before replying.
+              </div>
+            </div>
+            <div class="px-2 py-1">
+              <div data-markdown-root="" class="prose">
+                Ready: <a href="file:///tmp/demo/final.md">final.md</a>.
+              </div>
+            </div>
+          </div>
+          <div data-testid="turn-cards-container">
+            <div data-testid="changed-files-card">
+              <div class="review-row"><span title="file:///tmp/demo/app.css">app.css</span><span>+2 -1</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="antigravity.agentSidePanelInputBox"></div>
+    </section>
+  `;
+  const h = mount(html, { modules: { claudeUxStepUnfold: false, claudeUxTurnEndFold: true, claudeUxFileCards: true } });
+
+  const diffCard = h.doc.querySelector('[data-testid="changed-files-card"]');
+  diffCard.__reactFiber$test = {
+    memoizedProps: {
+      turnDiff: {
+        fileDiffs: {
+          'file:///tmp/demo/app.css': { additions: 2, deletions: 1 }
+        }
+      }
+    },
+    return: null
+  };
+
+  const rpcCalls = [];
+  const copied = [];
+  Object.defineProperty(h.window.navigator, 'clipboard', {
+    value: { writeText: async (t) => copied.push(t) },
+    configurable: true,
+    writable: true
+  });
+  h.window.__agProjectCall = async (action, payload) => {
+    rpcCalls.push({ action, payload });
+    if (action === 'statPaths') {
+      const stats = {};
+      for (const p of payload.paths || []) {
+        stats[p] = { exists: true, isDir: false, isFile: true, size: 64 };
+      }
+      return { ok: true, platform: 'win32', hasVsCode: true, stats };
+    }
+    if (action === 'fileMenuAction' && payload.op === 'listOpenWith') {
+      return {
+        ok: true,
+        supportsSystemChooser: true,
+        apps: [{ id: 'default', labelZh: '系统默认程序', labelEn: 'Default App' }]
+      };
+    }
+    return { ok: true };
+  };
+
+  h.window.__t.syncStepStream();
+  await h.microtasks();
+  h.flushFrames();
+
+  const names = [...h.doc.querySelectorAll('.ag-tf-row .ag-tf-name')].map((el) => el.textContent);
+  assert.deepEqual(names, ['app.css', 'final.md'], 'excludes thinking block links while keeping edited + final answer files');
+
+  const firstRow = h.doc.querySelector('.ag-tf-row');
+  const moreBtn = firstRow.querySelector('[data-ag-tf-more]');
+
+  /* Clicking chevron opens menu and marks active row; second click toggles closed */
+  moreBtn.click();
+  assert.ok(h.doc.getElementById('ag-file-action-menu'));
+  assert.equal(firstRow.getAttribute('data-ag-tf-active'), '1');
+  assert.equal(moreBtn.getAttribute('aria-expanded'), 'true');
+  moreBtn.click();
+  assert.equal(h.doc.getElementById('ag-file-action-menu'), null, 'second click toggles menu closed');
+  assert.equal(firstRow.getAttribute('data-ag-tf-active'), null);
+  assert.equal(moreBtn.getAttribute('aria-expanded'), null);
+
+  /* Keyboard navigation: ArrowDown -> ArrowRight -> ArrowLeft -> Enter -> Escape */
+  moreBtn.click();
+  const kd = (key) => h.doc.dispatchEvent(new h.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  kd('ArrowDown'); // open
+  kd('ArrowDown'); // vscode
+  kd('ArrowDown'); // openWith
+  let menu = h.doc.getElementById('ag-file-action-menu');
+  assert.equal(menu.querySelector('.ag-fm-item[data-active="1"]').getAttribute('data-ag-fm-act'), 'openWith');
+  kd('ArrowRight');
+  await h.microtasks();
+  await h.microtasks();
+  const sub = h.doc.getElementById('ag-file-openwith-sub');
+  assert.ok(sub && sub.querySelector('.ag-fm-item[data-active="1"]'), 'ArrowRight opens Open With submenu focused');
+  kd('ArrowLeft');
+  assert.equal(h.doc.getElementById('ag-file-openwith-sub'), null, 'ArrowLeft closes submenu');
+  kd('ArrowDown'); // saveAs
+  kd('ArrowDown'); // copyPath
+  kd('Enter');
+  await h.microtasks();
+  assert.ok(/app\.css$/.test(copied[0]), 'Enter invokes active copyPath item');
+
+  /* Scroll outside menu dismisses open menu */
+  moreBtn.click();
+  assert.ok(h.doc.getElementById('ag-file-action-menu'));
+  h.doc.querySelector('.chat-scroll-pane').dispatchEvent(new h.window.Event('scroll', { bubbles: false }));
+  assert.equal(h.doc.getElementById('ag-file-action-menu'), null, 'scrolling chat pane closes menu');
+
+  /* Right-click filename inside expanded native changed-files-card */
+  const reviewFileSpan = diffCard.querySelector('.review-row span');
+  const revEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 90 });
+  reviewFileSpan.dispatchEvent(revEv);
+  assert.equal(revEv.defaultPrevented, true, 'right-clicking file inside native review card opens action menu');
+  assert.ok(h.doc.getElementById('ag-file-action-menu'));
+  kd('Escape');
+  assert.equal(h.doc.getElementById('ag-file-action-menu'), null, 'Escape closes menu');
+
+  h.cleanups.forEach((fn) => fn());
+  h.close();
 });
