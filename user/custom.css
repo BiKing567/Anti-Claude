@@ -8056,6 +8056,3 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) :is(#ag-file-action-menu, 
 :is(html[data-ag-theme-mode="dark"] body, body.dark) :is(#ag-file-action-menu, #ag-file-openwith-sub) .ag-fm-sep {
   background-color: rgba(255, 255, 255, 0.08) !important;
 }
-
-
-
