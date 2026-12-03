@@ -1733,6 +1733,8 @@ function getOsAndCredentialPrefixes() {
   const realHome = resolveRealPathBestEffort(resolvedHome);
   const homes = resolvedHome === realHome ? [resolvedHome] : [resolvedHome, realHome];
   const prefixes = [
+    STATE_DIR,
+    resolveRealPathBestEffort(STATE_DIR),
     '/System',
     '/bin',
     '/sbin',
@@ -1750,8 +1752,12 @@ function getOsAndCredentialPrefixes() {
       path.join(h, '.gnupg'),
       path.join(h, '.aws'),
       path.join(h, '.kube'),
+      path.join(h, '.docker'),
+      path.join(h, '.config', 'gh'),
       path.join(h, '.config', 'gcloud'),
-      path.join(h, 'Library', 'Keychains')
+      path.join(h, '.gemini', 'antigravity', 'conversations'),
+      path.join(h, 'Library', 'Keychains'),
+      path.join(h, 'Library', 'Cookies')
     );
   }
   return prefixes;
@@ -1759,8 +1765,6 @@ function getOsAndCredentialPrefixes() {
 
 function getBlockedSystemPrefixes() {
   return [
-    STATE_DIR,
-    resolveRealPathBestEffort(STATE_DIR),
     GLOBAL_SKILLS_DIR,
     resolveRealPathBestEffort(GLOBAL_SKILLS_DIR),
     GLOBAL_AGENTS_DIR,
@@ -1787,6 +1791,11 @@ function matchesBlockedPrefixesOrCredFiles(absPath, blockedPrefixes) {
       base === '.npmrc' ||
       base === '.pypirc' ||
       base === '.git-credentials' ||
+      base === 'credentials.json' ||
+      /^client_secret.*\.json$/i.test(base) ||
+      base === '.env' ||
+      (base.startsWith('.env.') && !/^\.env\.(?:example|sample|template|defaults)$/i.test(base)) ||
+      /\.(?:pem|key|p12|pfx|kdbx)$/i.test(base) ||
       base === 'id_rsa' ||
       base === 'id_ed25519' ||
       base === 'id_ecdsa'
@@ -3446,9 +3455,53 @@ function spawnDetachedApp(cmd, args, opts = {}) {
   }
 }
 
+export const BLOCKED_DEFAULT_OPEN_EXTS = new Set([
+  '.app',
+  '.command',
+  '.tool',
+  '.terminal',
+  '.workflow',
+  '.action',
+  '.pkg',
+  '.dmg',
+  '.exe',
+  '.msi',
+  '.msp',
+  '.bat',
+  '.cmd',
+  '.com',
+  '.scr',
+  '.vbs',
+  '.vbe',
+  '.jse',
+  '.wsf',
+  '.wsh',
+  '.ps1',
+  '.hta',
+  '.cpl',
+  '.msc',
+  '.lnk',
+  '.url',
+  '.reg',
+  '.inf',
+  '.sh',
+  '.zsh',
+  '.bash',
+  '.csh',
+  '.ksh',
+  '.run',
+  '.bin'
+]);
+
 export function openLocalFileWithDefault(abs) {
   const st = fs.statSync(abs, { throwIfNoEntry: false });
   if (!st) return Promise.resolve({ ok: false, error: 'not_found' });
+  if (st.isFile()) {
+    const ext = path.extname(abs).toLowerCase();
+    if (BLOCKED_DEFAULT_OPEN_EXTS.has(ext) || (process.platform === 'win32' && ext === '.js')) {
+      return Promise.resolve({ ok: false, error: 'blocked_executable_type' });
+    }
+  }
   if (process.platform === 'win32') {
     if (st.isDirectory()) {
       return runWin32LaunchAndRaise({
@@ -3592,7 +3645,7 @@ async function openLocalFileWithApp(abs, appId) {
   return { ok: false, error: `unknown_app:${appId}` };
 }
 
-function saveLocalFileAsNative(abs) {
+function saveLocalFileAsNative(abs, { lang = 'en' } = {}) {
   return new Promise((resolve) => {
     const st = fs.statSync(abs, { throwIfNoEntry: false });
     if (!st) return resolve({ ok: false, error: 'not_found' });
@@ -3670,14 +3723,19 @@ function saveLocalFileAsNative(abs) {
       return;
     }
     if (process.platform === 'darwin') {
+      const promptStr = lang === 'zh' ? '另存为' : 'Save As';
+      const osaScript = [
+        'on run argv',
+        '  set promptText to item 1 of argv',
+        '  set defName to item 2 of argv',
+        '  set defDir to item 3 of argv',
+        '  activate',
+        '  POSIX path of (choose file name with prompt promptText default name defName default location (POSIX file defDir))',
+        'end run'
+      ].join('\n');
       execFile(
         'osascript',
-        [
-          '-e',
-          'activate',
-          '-e',
-          `POSIX path of (choose file name with prompt "另存为" default name ${JSON.stringify(baseName)} default location (POSIX file ${JSON.stringify(dirName)}))`
-        ],
+        ['-e', osaScript, promptStr, baseName, dirName],
         { encoding: 'utf8', timeout: 120000 },
         (err, stdout, stderr) => {
           if (err) {
@@ -5233,13 +5291,6 @@ if (isMainModule) {
   } else {
     rebuildBundleIfNeeded();
     console.log(`[Anti-Claude Daemon] Started (${cachedVersion}) | userDir=${USER_DIR} | sqlite=${Boolean(DatabaseSync)}`);
-    if (process.platform === 'win32') {
-      setTimeout(() => {
-        try {
-          ensureWin32UiWorker();
-        } catch {}
-      }, 1500).unref();
-    }
     await sync();
     setInterval(sync, 2500);
   }

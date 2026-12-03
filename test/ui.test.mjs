@@ -2048,7 +2048,7 @@ test('fileReveal: macOS native context menu on edited step rows, inline pills, F
   `;
 
   /* 1. English mode (i18n: false, default) on macOS */
-  const hEn = mount(html, { modules: { i18n: false, claudeUxFileReveal: true } });
+  const hEn = mount(html, { modules: { i18n: false, claudeUxFileReveal: true, claudeUxFileCards: false } });
   Object.defineProperty(hEn.window.navigator, 'platform', { value: 'MacIntel', configurable: true });
   const shownEn = [];
   const revealedEn = [];
@@ -2095,7 +2095,7 @@ test('fileReveal: macOS native context menu on edited step rows, inline pills, F
   }
 
   /* 2. Chinese mode (i18n: true) on macOS */
-  const hZh = mount(html, { modules: { i18n: true, claudeUxFileReveal: true } });
+  const hZh = mount(html, { modules: { i18n: true, claudeUxFileReveal: true, claudeUxFileCards: false } });
   Object.defineProperty(hZh.window.navigator, 'platform', { value: 'MacIntel', configurable: true });
   const shownZh = [];
   const revealedZh = [];
@@ -2136,7 +2136,7 @@ test('fileReveal: Windows %3A drive URI & WSL UNC URI labels, clean reveal URI, 
     [false, 'Show in File Explorer'],
     [true, '在文件管理器中打开']
   ]) {
-    const h = mount(html, { modules: { i18n: isZh, claudeUxFileReveal: true } });
+    const h = mount(html, { modules: { i18n: isZh, claudeUxFileReveal: true, claudeUxFileCards: false } });
     Object.defineProperty(h.window.navigator, 'platform', { value: 'Win32', configurable: true });
     const copied = [];
     Object.defineProperty(h.window.navigator, 'clipboard', {
@@ -2205,7 +2205,7 @@ test('fileReveal: Deleted step parent fallback, DOM fallback menu, daemon RPC fa
   `;
 
   /* 1. Fallback DOM menu + daemon RPC fallback when electronNative is absent */
-  const h = mount(html, { modules: { i18n: true, claudeUxFileReveal: true } });
+  const h = mount(html, { modules: { i18n: true, claudeUxFileReveal: true, claudeUxFileCards: false } });
   Object.defineProperty(h.window.navigator, 'platform', { value: 'MacIntel', configurable: true });
   const rpcCalls = [];
   h.window.__agProjectCall = async (action, payload) => {
@@ -2276,7 +2276,7 @@ test('fileReveal: Deleted step parent fallback, DOM fallback menu, daemon RPC fa
   }
 
   /* 2. Feature switch claudeUxFileReveal: false passes through untouched */
-  const hOff = mount(html, { modules: { i18n: false, claudeUxFileReveal: false } });
+  const hOff = mount(html, { modules: { i18n: false, claudeUxFileReveal: false, claudeUxFileCards: false } });
   try {
     const offEv = new hOff.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
     hOff.doc.getElementById('ok-pill').dispatchEvent(offEv);
@@ -2849,6 +2849,16 @@ test('daemon file action helpers enforce credential/OS boundaries and reject bin
     const missReveal = await daemon.revealLocalPath(missingPath);
     assert.equal(missReveal.ok, false);
     assert.equal(missReveal.error, 'not_found');
+
+    /* Security hardening: block .env secrets (allow .env.example) and refuse direct OS execution of scripts */
+    assert.equal(daemon.isBlockedOsOrCredentialPath(path.join(tmpDir, '.env')), true);
+    assert.equal(daemon.isBlockedOsOrCredentialPath(path.join(tmpDir, '.env.production')), true);
+    assert.equal(daemon.isBlockedOsOrCredentialPath(path.join(tmpDir, '.env.example')), false);
+    const cmdFile = path.join(tmpDir, 'run.command');
+    fs.writeFileSync(cmdFile, '#!/bin/sh\necho hi\n', 'utf8');
+    const blockedOpen = await daemon.openLocalFileWithDefault(cmdFile);
+    assert.equal(blockedOpen.ok, false);
+    assert.equal(blockedOpen.error, 'blocked_executable_type');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -2986,6 +2996,30 @@ test('fileCards: toggle button, scroll close, keyboard nav, thinking exclusion, 
   assert.ok(bottomMenu);
   assert.ok(parseInt(bottomMenu.style.top, 10) < 700, 'menu flips above button when near viewport bottom');
   moreBtn.click();
+
+  /* Unified context menu: right-clicking a [data-uri] step pill or Fiber artifact card opens #ag-file-action-menu */
+  const stepPill = h.doc.createElement('span');
+  stepPill.setAttribute('data-uri', 'file:///tmp/demo/step.ts');
+  stepPill.textContent = 'step.ts';
+  h.doc.querySelector('[data-testid="agent-response"]').appendChild(stepPill);
+  const stepEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 90, clientY: 110 });
+  stepPill.dispatchEvent(stepEv);
+  assert.equal(stepEv.defaultPrevented, true, 'unified fileCards menu intercepts [data-uri] step pills');
+  assert.ok(h.doc.getElementById('ag-file-action-menu'));
+  kd('Escape');
+
+  const artWrap = h.doc.createElement('div');
+  artWrap.setAttribute('data-testid', 'bubble-artifact-cards');
+  const artCard = h.doc.createElement('div');
+  artCard.textContent = 'Demo Plan';
+  artCard.__reactFiber$test = { memoizedProps: { uri: 'file:///tmp/demo/plan.md' }, return: null };
+  artWrap.appendChild(artCard);
+  h.doc.querySelector('[data-testid="agent-response"]').appendChild(artWrap);
+  const artEv = new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 95, clientY: 115 });
+  artCard.dispatchEvent(artEv);
+  assert.equal(artEv.defaultPrevented, true, 'unified fileCards menu intercepts Fiber artifact cards');
+  assert.ok(h.doc.getElementById('ag-file-action-menu'));
+  kd('Escape');
 
   h.cleanups.forEach((fn) => fn());
   h.close();

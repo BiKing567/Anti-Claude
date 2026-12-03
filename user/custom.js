@@ -1709,10 +1709,19 @@
     /* 2. Local file/folder links in the final answer block (excluding collapsed/thinking regions) */
     const scanRoot = layout?.finalEl || layout?.body;
     if (scanRoot) {
-      for (const el of scanRoot.querySelectorAll('bdi.context-scope-mention, a[href^="file:"]')) {
+      for (const el of scanRoot.querySelectorAll('bdi.context-scope-mention, a[href^="file:"], [data-uri^="file:"]')) {
         if (isInsideThinkingOrHiddenBlock(el, scanRoot)) continue;
-        const href = extractFileHrefFromElement(el);
+        if (el.closest && el.closest('[data-testid="skill-scope-item-pill"]')) continue;
+        const href = extractFileHrefFromElement(el) || (el.getAttribute && el.getAttribute('data-uri')) || '';
         if (href) addItem(href, { edited: false });
+      }
+    }
+
+    /* 3. Turn artifact cards resolved via React Fiber */
+    for (const artEl of turnEl.querySelectorAll('[data-testid="bubble-artifact-cards"] > *')) {
+      if (typeof extractFileTargetFromFiber === 'function') {
+        const artTarget = extractFileTargetFromFiber(artEl);
+        if (artTarget && artTarget.fileUri) addItem(artTarget.fileUri, { edited: false });
       }
     }
 
@@ -1812,20 +1821,29 @@
       return;
     }
     const timeoutMs = op === 'saveAs' ? 125000 : 15000;
+    const reqPayload = {
+      op,
+      targetPath: item.path,
+      lang: FEAT.i18n ? 'zh' : 'en',
+      ...(op === 'reveal' && item.preferParentDir ? { fallbackToParent: true } : {}),
+      ...extra
+    };
     window
-      .__agProjectCall('fileMenuAction', { op, targetPath: item.path, ...extra }, timeoutMs)
+      .__agProjectCall('fileMenuAction', reqPayload, timeoutMs)
       .then((res) => {
         if (disposed) return;
         if (op === 'saveAs' && res && res.ok && !res.canceled) {
           showProjectsFloatingNotice(L('文件已另存为', 'File saved'), 1800);
         } else if (res && !res.ok && !res.canceled) {
           const msg =
-            res.error === 'vscode_not_found'
-              ? L('未检测到 VS Code 安装', 'VS Code not found')
-              : res.error === 'not_found'
-                ? L('文件或目录不存在', 'File not found')
-                : L('操作失败', 'Action failed');
-          showProjectsFloatingNotice(msg, 2000);
+            res.error === 'blocked_executable_type'
+              ? L('可执行或脚本文件不直接运行，请用 VS Code 打开或在目录中显示', 'Executable/script files are not run directly; use Open in VS Code or Reveal')
+              : res.error === 'vscode_not_found'
+                ? L('未检测到 VS Code 安装', 'VS Code not found')
+                : res.error === 'not_found'
+                  ? L('文件或目录不存在', 'File not found')
+                  : L('操作失败', 'Action failed');
+          showProjectsFloatingNotice(msg, 2400);
         }
       })
       .catch(() => {});
@@ -2270,6 +2288,7 @@
 
   function resolveFileItemFromContextTarget(el) {
     if (!el || !el.closest) return null;
+    if (el.closest('.code-line, [data-diff-type], [data-line-start]')) return null;
     const row = el.closest('.ag-tf-row');
     if (row && row._agFileItem) return row._agFileItem;
     const mention = el.closest('bdi.context-scope-mention, a[href^="file:"]');
@@ -2312,6 +2331,18 @@
         }
       }
     }
+    /* Reuse PR #14 session file resolver for tool step pills, [data-file-uri] rows & Fiber artifact cards */
+    if (typeof resolveSessionFileTargetFromNode === 'function') {
+      const target = resolveSessionFileTargetFromNode(el);
+      if (target && target.fsPath) {
+        return {
+          key: normalizeFilePathKey(target.fsPath),
+          path: target.fsPath,
+          name: fileBaseName(target.fsPath) || target.fsPath,
+          preferParentDir: Boolean(target.preferParentDir)
+        };
+      }
+    }
     return null;
   }
 
@@ -2320,18 +2351,26 @@
     const t = e.target;
     const el = t && t.nodeType === 1 ? t : t && t.parentElement;
     if (!el || !el.closest) return;
-    if (el.closest('input, textarea, [contenteditable="true"], .monaco-editor, .monaco-diff-editor, .xterm')) return;
+    if (
+      el.closest(
+        'input, textarea, [contenteditable="true"], [data-lexical-editor="true"], .monaco-editor, .monaco-diff-editor, .xterm, #ag-file-action-menu, #ag-file-openwith-sub, #ag-file-context-menu, #ag-recent-row-menu, #ag-project-action-menu'
+      )
+    ) {
+      return;
+    }
     const item = resolveFileItemFromContextTarget(el);
     if (!item) return;
     if (!el.closest('.ag-tf-row')) {
       try {
-        const sel = window.getSelection && String(window.getSelection()).trim();
-        if (sel && sel.length > item.name.length + 6 && sel !== item.path) return;
+        const sel = window.getSelection && window.getSelection();
+        const selStr = sel ? String(sel).trim() : '';
+        if (sel && sel.isCollapsed !== true && selStr && selStr.length > item.name.length + 6 && selStr !== item.path) return;
       } catch {}
     }
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
+    closeFileContextMenu();
     openTurnFileActionMenu(item, e.clientX, e.clientY);
   };
   document.addEventListener('contextmenu', onFileMentionContextMenuCapture, true);
@@ -9397,7 +9436,7 @@
     if (!el || !el.closest) return;
     if (
       el.closest(
-        'input, textarea, [contenteditable="true"], [data-lexical-editor="true"], .monaco-editor, .monaco-diff-editor, .xterm, #ag-recent-row-menu, #ag-file-context-menu, #ag-project-action-menu, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
+        'input, textarea, [contenteditable="true"], [data-lexical-editor="true"], .monaco-editor, .monaco-diff-editor, .xterm, #ag-recent-row-menu, #ag-file-context-menu, #ag-file-action-menu, #ag-file-openwith-sub, #ag-project-action-menu, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
       )
     ) {
       return;
@@ -9409,7 +9448,7 @@
       } catch {}
     }
 
-    if (FEAT.fileReveal) {
+    if (FEAT.fileReveal && !FEAT.fileCards) {
       const fileTarget = resolveSessionFileTargetFromNode(el);
       if (fileTarget) {
         const fileActions = [
