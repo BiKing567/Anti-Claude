@@ -81,7 +81,8 @@
     }
     return defaultVal;
   }
-  const FEAT = {
+  let masterEnabled = effectiveModBool('antiClaudeEnabled', true);
+  const SAVED_FEAT = {
     i18n: effectiveModBool('i18n', false),
     stepUnfold: effectiveModBool('claudeUxStepUnfold', true),
     turnEndFold: effectiveModBool('claudeUxTurnEndFold', false),
@@ -101,6 +102,13 @@
     overviewPanel: effectiveModBool('claudeUxOverviewPanel', true),
     fileCards: effectiveModBool('claudeUxFileCards', true)
   };
+  const FEAT = Object.assign({}, SAVED_FEAT);
+  function syncEffectiveFeat() {
+    for (const k of Object.keys(SAVED_FEAT)) {
+      FEAT[k] = masterEnabled ? Boolean(SAVED_FEAT[k]) : false;
+    }
+  }
+  syncEffectiveFeat();
   const L = (zh, en) => (FEAT.i18n ? zh : en);
 
   /* an older instance that was never cleaned up (no ctx.onCleanup) must not keep running */
@@ -114,12 +122,14 @@
   const docRoot = document.documentElement;
   const origDocLang = docRoot ? docRoot.getAttribute('lang') : null;
   const hadDocLang = docRoot ? docRoot.hasAttribute('lang') : false;
-  if (docRoot && origDocLang !== 'zh-CN') {
-    docRoot.setAttribute('lang', 'zh-CN');
-  }
-  if (docRoot) {
-    docRoot.setAttribute('data-ag-ux-lang', FEAT.i18n ? 'zh' : 'en');
-    docRoot.setAttribute('data-ag-cjk-scale', currentCjkScale);
+  if (masterEnabled) {
+    if (docRoot && origDocLang !== 'zh-CN') {
+      docRoot.setAttribute('lang', 'zh-CN');
+    }
+    if (docRoot) {
+      docRoot.setAttribute('data-ag-ux-lang', FEAT.i18n ? 'zh' : 'en');
+      docRoot.setAttribute('data-ag-cjk-scale', currentCjkScale);
+    }
   }
 
   const userToggled = new WeakSet();
@@ -2353,7 +2363,7 @@
     if (!el || !el.closest) return;
     if (
       el.closest(
-        'input, textarea, [contenteditable="true"], [data-lexical-editor="true"], .monaco-editor, .monaco-diff-editor, .xterm, #ag-file-action-menu, #ag-file-openwith-sub, #ag-file-context-menu, #ag-recent-row-menu, #ag-project-action-menu'
+        'input, textarea, [contenteditable="true"], [data-lexical-editor="true"], .monaco-editor, .monaco-diff-editor, .xterm, [data-testid="bottom-terminal-panel"], [data-testid="voice-dock"], [role="menu"], [data-radix-popper-content-wrapper], #ag-file-action-menu, #ag-file-openwith-sub, #ag-file-context-menu, #ag-recent-row-menu, #ag-project-action-menu'
       )
     ) {
       return;
@@ -2381,6 +2391,11 @@
     lastSyncTs = Date.now();
     const runFullChrome = !fromObserver || pendingSyncHasNonChatMut;
     pendingSyncHasNonChatMut = false;
+
+    if (!masterEnabled) {
+      if (runFullChrome) reconcileSettingsPanel();
+      return;
+    }
 
     if (FEAT.stepUnfold) {
       const workedBtns = document.querySelectorAll('button[data-testid="worked-for-collapsible"]');
@@ -2549,24 +2564,66 @@
         if (inView) return inView;
       }
     }
-    const boxes = document.querySelectorAll('[id="antigravity.agentSidePanelInputBox"]');
+    const boxes = Array.from(document.querySelectorAll('[id="antigravity.agentSidePanelInputBox"]'));
     if (boxes.length <= 1) return boxes[0] || null;
+
+    const hasLayoutGeometry = boxes.some((b) => {
+      try {
+        const r = b.getBoundingClientRect && b.getBoundingClientRect();
+        return Boolean(r && r.width > 0 && r.height > 0);
+      } catch {
+        return false;
+      }
+    });
+    const isBoxVisible = (b) => {
+      if (!b || !b.isConnected) return false;
+      try {
+        const cs = getComputedStyle(b);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        let cur = b.parentElement;
+        while (cur && cur !== document.body) {
+          const pcs = getComputedStyle(cur);
+          if (pcs.display === 'none' || pcs.visibility === 'hidden') return false;
+          cur = cur.parentElement;
+        }
+        if (hasLayoutGeometry) {
+          const r = b.getBoundingClientRect && b.getBoundingClientRect();
+          if (!r || r.width <= 0 || r.height <= 0) return false;
+        }
+      } catch {}
+      return true;
+    };
+
     const ae = document.activeElement;
     if (ae && ae.closest) {
+      const aeDirect = ae.closest('[id="antigravity.agentSidePanelInputBox"]');
+      if (aeDirect && isBoxVisible(aeDirect)) return aeDirect;
       const aeView = ae.closest('[data-testid="conversation-view"]');
       if (aeView) {
         const aeBox = aeView.querySelector('[id="antigravity.agentSidePanelInputBox"]');
-        if (aeBox) return aeBox;
+        if (aeBox && isBoxVisible(aeBox)) return aeBox;
       }
     }
     const cid = getActiveCascadeId();
+    let mainCidBox = null;
     if (cid) {
       for (const b of boxes) {
         const v = b.closest && b.closest('[data-testid="conversation-view"]');
-        if (v && v.getAttribute('data-cascade-id') === cid) return b;
+        if (v && v.getAttribute('data-cascade-id') === cid) {
+          mainCidBox = b;
+          break;
+        }
       }
     }
-    return boxes[0] || null;
+    const floatingExpanded = boxes.find(
+      (b) => b.closest && b.closest('[data-testid="aux-pane-floating-composer"][data-mode="expanded"]') && isBoxVisible(b)
+    );
+    if (floatingExpanded && (!mainCidBox || !isBoxVisible(mainCidBox))) {
+      return floatingExpanded;
+    }
+    if (mainCidBox && isBoxVisible(mainCidBox)) return mainCidBox;
+    if (floatingExpanded) return floatingExpanded;
+    return boxes.find(isBoxVisible) || mainCidBox || boxes[0] || null;
   }
 
   function discoverAgentInputProps(anchorEl) {
@@ -4606,7 +4663,7 @@
     'onEditCustomModel', 'bestOfNConfig', 'contextWindow', 'isModelListLoading', 'finalFocus', 'footerExtra',
     'orchestratorPick', 'children', 'groups', 'effortIndex', 'orchestratorPlanners', 'orchestratorPlannerIndex',
     'orchestratorDefaultPlanner', 'orchestratorExecutors', 'lockedReason', 'tooltipNote',
-    'locked', 'hideThinkingEffort'
+    'locked', 'hideThinkingEffort', 'groupedModels', 'modelListFootnote', 'hidePlanAndUsage', 'hasModelIcons'
   ]);
   let bypassNativeModelTriggerUntil = 0;
 
@@ -4631,6 +4688,7 @@
     else if (api.lockedReason !== undefined && api.lockedReason !== null) gaps.hard.push('lockedReason');
     if (api.bestOfNConfig && api.bestOfNConfig.isBestOfNEnabled === true) gaps.hard.push('bestOfN');
     if (api.footerExtra) gaps.soft.push('footerExtra');
+    if (api.modelListFootnote && typeof api.modelListFootnote !== 'string') gaps.soft.push('modelListFootnote');
     if (api.supportsCustomModels === true) gaps.soft.push('customModels');
     if (
       api.contextWindow &&
@@ -5645,6 +5703,11 @@
       }
     };
 
+    const rawFootnote = typeof api?.modelListFootnote === 'string' ? api.modelListFootnote.trim() : '';
+    const modelFootnoteHtml = rawFootnote
+      ? `<div class="ag-cm-note" data-ag-cm-footnote="1">${escapeHtml(rawFootnote)}</div>`
+      : '';
+
     const nextMainHtml = `
       <div class="ag-cm-sec-hdr">${L('模型 · 本次会话', 'Models · This chat')}</div>
       ${tooltipNoteHtml}
@@ -5660,6 +5723,7 @@
           ${SVG_CM_CHEVRON}
         </span>
       </button>
+      ${modelFootnoteHtml}
       ${nativeRowHtml}
     `;
     setPopHtmlIfChanged(mainPop, nextMainHtml);
@@ -10310,41 +10374,83 @@
 
   function renderSettingsPanelContent(panel) {
     if (!panel) return;
-    panel.setAttribute('aria-label', L('界面增强设置', 'UI Enhancements Settings'));
+    const LP = (zh, en) => (SAVED_FEAT.i18n ? zh : en);
+    const shortcutHint = /Mac/i.test(navigator.platform || '') ? '⌥⇧A' : 'Alt+Shift+A';
+    const inlineSwitchTrack = (checked) =>
+      `position:relative;display:inline-flex;align-items:center;flex:0 0 auto;width:32px;height:18px;padding:0;border:none;border-radius:999px;cursor:pointer;transition:background-color 170ms ease;background-color:${
+        checked ? 'var(--primary, #2F75C3)' : 'var(--secondary, rgba(128,128,128,0.28))'
+      };`;
+    const inlineSwitchKnob = (checked) =>
+      `display:inline-block;width:14px;height:14px;border-radius:50%;background:#FFFFFF;box-shadow:0 1px 2px rgba(0,0,0,0.20);transition:transform 170ms cubic-bezier(0.16,1,0.3,1);transform:translateX(${
+        checked ? '16px' : '2px'
+      });pointer-events:none;`;
+    panel.setAttribute('aria-label', LP('界面增强设置', 'UI Enhancements Settings'));
     panel.innerHTML = `
-      <div class="ag-cux-settings-wrap">
+      <div class="ag-cux-settings-wrap" style="max-width:640px;margin:0 auto;padding:28px 32px 44px 32px;display:flex;flex-direction:column;gap:20px;">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
           <div>
-            <h2 class="text-2xl m-0" style="color:var(--foreground)">${L('界面增强', 'UI Enhancements')}</h2>
-            <div class="ag-cux-settings-desc" style="margin-top:4px">${L(
+            <h2 class="text-2xl m-0" style="color:var(--foreground);font-size:22px;font-weight:600;line-height:1.3;">${LP('界面增强', 'UI Enhancements')}</h2>
+            <div class="ag-cux-settings-desc" style="margin-top:4px;font-size:13px;color:var(--muted-foreground);line-height:1.45;">${LP(
               '管理 Anti-Claude 语言、视觉、过程流与侧边栏效率模块，点击开关即时生效并跨重启自动记忆。',
               'Configure Anti-Claude language, layout, execution stream, and sidebar modules. Changes apply immediately and persist across restarts.'
             )}</div>
           </div>
-          <span class="ag-cux-toast" data-ag-cux-toast data-visible="false">${L('✓ 已保存并即时生效', '✓ Saved and applied')}</span>
+          <span class="ag-cux-toast" data-ag-cux-toast data-visible="false" style="font-size:12px;color:var(--muted-foreground);white-space:nowrap;opacity:0;transition:opacity 160ms ease;">${LP('✓ 已保存并即时生效', '✓ Saved and applied')}</span>
         </div>
+        <div class="ag-cux-settings-group" data-ag-cux-master-card="1" style="border-radius:12px;border:1px solid var(--card-border, var(--border, rgba(128,128,128,0.22)));background:var(--card, transparent);overflow:hidden;">
+          <div class="ag-cux-settings-row" style="display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 16px;">
+            <div style="min-width:0">
+              <div class="ag-cux-settings-title" style="display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:var(--foreground);">
+                <span>${escapeHtml(LP('启用 Anti-Claude 插件', 'Enable Anti-Claude'))}</span>
+                ${
+                  masterEnabled
+                    ? ''
+                    : `<span data-ag-cux-paused-badge="1" style="font-size:11px;font-weight:500;padding:1px 7px;border-radius:9999px;background:var(--secondary, rgba(128,128,128,0.16));color:var(--muted-foreground);">${escapeHtml(
+                        LP('已暂停 · 原生模式', 'Paused · Native mode')
+                      )}</span>`
+                }
+              </div>
+              <div class="ag-cux-settings-desc" style="margin-top:3px;font-size:12.5px;color:var(--muted-foreground);line-height:1.45;">${escapeHtml(
+                LP(
+                  `一键开启或暂停全部界面美化与效率增强（快捷键 ${shortcutHint}）；关闭后立刻恢复 100% 原生 Antigravity 界面并保留下方各项配置。`,
+                  `Toggle all Anti-Claude styling and UX enhancements at once (${shortcutHint}). Pausing restores 100% native Antigravity while keeping your module preferences below.`
+                )
+              )}</div>
+            </div>
+            <button type="button" class="ag-claude-switch" role="switch" data-ag-cux-master-switch="1" aria-label="${escapeHtml(
+              LP('启用 Anti-Claude 插件', 'Enable Anti-Claude')
+            )}" aria-checked="${Boolean(masterEnabled)}" style="${inlineSwitchTrack(masterEnabled)}"><span style="${inlineSwitchKnob(
+              masterEnabled
+            )}"></span></button>
+          </div>
+        </div>
+        <div data-ag-cux-submodules="1" style="display:flex;flex-direction:column;gap:20px;${
+          masterEnabled ? '' : 'opacity:0.45;pointer-events:none;user-select:none;'
+        }">
         ${SETTINGS_GROUPS.map(
           (grp) => `
           <div style="display:flex;flex-direction:column;gap:8px">
-            <h3 class="m-0">${escapeHtml(L(grp.headingZh, grp.headingEn))}</h3>
-            <div class="ag-cux-settings-group">
+            <h3 class="m-0" style="font-size:13px;font-weight:600;color:var(--muted-foreground);">${escapeHtml(LP(grp.headingZh, grp.headingEn))}</h3>
+            <div class="ag-cux-settings-group" style="border-radius:12px;border:1px solid var(--card-border, var(--border, rgba(128,128,128,0.2)));background:var(--card, transparent);overflow:hidden;">
               ${grp.items
                 .map(
                   ([modKey, featKey, titleZh, titleEn, descZh, descEn]) => `
-                <div class="ag-cux-settings-row">
+                <div class="ag-cux-settings-row" style="display:flex;align-items:center;justify-content:space-between;gap:16px;padding:13px 16px;">
                   <div style="min-width:0">
-                    <div class="ag-cux-settings-title">${escapeHtml(L(titleZh, titleEn))}</div>
-                    <div class="ag-cux-settings-desc">${escapeHtml(L(descZh, descEn))}</div>
+                    <div class="ag-cux-settings-title" style="font-size:13.5px;font-weight:500;color:var(--foreground);">${escapeHtml(LP(titleZh, titleEn))}</div>
+                    <div class="ag-cux-settings-desc" style="margin-top:2px;font-size:12.5px;color:var(--muted-foreground);line-height:1.45;">${escapeHtml(LP(descZh, descEn))}</div>
                   </div>
-                  <button type="button" class="ag-claude-switch" role="switch" data-ag-cux-switch="${modKey}" data-ag-cux-feat="${featKey}" aria-label="${escapeHtml(L(titleZh, titleEn))}" aria-checked="${Boolean(FEAT[featKey])}"><span></span></button>
+                  <button type="button" class="ag-claude-switch" role="switch" data-ag-cux-switch="${modKey}" data-ag-cux-feat="${featKey}" aria-label="${escapeHtml(LP(titleZh, titleEn))}" aria-checked="${Boolean(SAVED_FEAT[featKey])}" style="${inlineSwitchTrack(
+                    Boolean(SAVED_FEAT[featKey])
+                  )}"><span style="${inlineSwitchKnob(Boolean(SAVED_FEAT[featKey]))}"></span></button>
                 </div>${
                   modKey === 'claudeUxLongPasteAttach'
                     ? `
-                <div class="ag-cux-settings-row ag-cux-settings-subrow" data-ag-cux-paste-threshold-row${FEAT.longPasteAttach ? '' : ' hidden'}>
+                <div class="ag-cux-settings-row ag-cux-settings-subrow" data-ag-cux-paste-threshold-row${SAVED_FEAT.longPasteAttach ? '' : ' hidden'}>
                   <div style="min-width:0">
-                    <div class="ag-cux-settings-title">${escapeHtml(L('自动转换字符阈值', 'Auto-Convert Character Threshold'))}</div>
+                    <div class="ag-cux-settings-title">${escapeHtml(LP('自动转换字符阈值', 'Auto-Convert Character Threshold'))}</div>
                     <div class="ag-cux-settings-desc">${escapeHtml(
-                      L(
+                      LP(
                         '粘贴文本达到该长度时转为 .txt 附件（1,000 – 8,000 字符，步长 500）',
                         'Convert pasted text at or above this length into a .txt snippet (1,000 – 8,000 chars, step 500)'
                       )
@@ -10353,7 +10459,7 @@
                   <div class="ag-cux-range-wrap">
                     <input type="range" class="ag-cux-range" data-ag-cux-paste-range min="${LONG_PASTE_MIN_CHARS}" max="${LONG_PASTE_MAX_CHARS}" step="${LONG_PASTE_STEP_CHARS}" value="${currentLongPasteThreshold}" style="--ag-range-pct:${Math.round(
                       ((currentLongPasteThreshold - LONG_PASTE_MIN_CHARS) / (LONG_PASTE_MAX_CHARS - LONG_PASTE_MIN_CHARS)) * 100
-                    )}%" aria-label="${escapeHtml(L('自动转换字符阈值', 'Auto-Convert Character Threshold'))}" />
+                    )}%" aria-label="${escapeHtml(LP('自动转换字符阈值', 'Auto-Convert Character Threshold'))}" />
                     <span class="ag-cux-range-val" data-ag-cux-paste-val>${escapeHtml(
                       formatPasteThresholdBadge(currentLongPasteThreshold)
                     )}</span>
@@ -10366,18 +10472,18 @@
               ${
                 grp.id === 'lang-typo'
                   ? `
-                <div class="ag-cux-settings-row">
+                <div class="ag-cux-settings-row" style="display:flex;align-items:center;justify-content:space-between;gap:16px;padding:13px 16px;">
                   <div style="min-width:0">
-                    <div class="ag-cux-settings-title">${escapeHtml(L('中文字体字高校准', 'CJK Optical Font Scale'))}</div>
-                    <div class="ag-cux-settings-desc">${escapeHtml(
-                      L(
+                    <div class="ag-cux-settings-title" style="font-size:13.5px;font-weight:500;color:var(--foreground);">${escapeHtml(LP('中文字体字高校准', 'CJK Optical Font Scale'))}</div>
+                    <div class="ag-cux-settings-desc" style="margin-top:2px;font-size:12.5px;color:var(--muted-foreground);line-height:1.45;">${escapeHtml(
+                      LP(
                         '调整苹方汉字与西文的视觉字高比例：94.5%（Apple 官网排印）、95%（均衡默认）、100%（系统原生字高）',
                         'Calibrate CJK glyph height relative to Latin text: 94.5% (Apple typography), 95% (balanced default), or 100% (native)'
                       )
                     )}</div>
                   </div>
                   <div class="ag-cux-seg-group" role="radiogroup" aria-label="${escapeHtml(
-                    L('中文字体字高校准', 'CJK Optical Font Scale')
+                    LP('中文字体字高校准', 'CJK Optical Font Scale')
                   )}">
                     ${CJK_SCALE_OPTIONS.map(
                       ([val, label]) =>
@@ -10392,17 +10498,26 @@
             </div>
           </div>`
         ).join('')}
+        </div>
       </div>
     `;
+    const masterSw = panel.querySelector('[data-ag-cux-master-switch="1"]');
+    if (masterSw) {
+      masterSw.addEventListener('click', () => {
+        setMasterEnabled(!masterEnabled, { showToast: false });
+      });
+    }
     panel.querySelectorAll('[data-ag-cux-switch]').forEach((sw) => {
       sw.addEventListener('click', () => {
+        if (!masterEnabled) return;
         const modKey = sw.getAttribute('data-ag-cux-switch');
         const featKey = sw.getAttribute('data-ag-cux-feat');
-        setModuleOverride(modKey, featKey, !FEAT[featKey]);
+        setModuleOverride(modKey, featKey, !SAVED_FEAT[featKey]);
       });
     });
     panel.querySelectorAll('[data-ag-cux-cjk-scale]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (!masterEnabled) return;
         setCjkScaleOverride(btn.getAttribute('data-ag-cux-cjk-scale'));
       });
     });
@@ -10419,9 +10534,11 @@
         return next;
       };
       pasteRange.addEventListener('input', () => {
+        if (!masterEnabled) return;
         updateRangePreview(pasteRange.value);
       });
       pasteRange.addEventListener('change', () => {
+        if (!masterEnabled) return;
         setLongPasteThresholdOverride(pasteRange.value);
       });
     }
@@ -10514,9 +10631,11 @@
     const toast = settingsPanelEl.querySelector('[data-ag-cux-toast]');
     if (!toast) return;
     toast.setAttribute('data-visible', 'true');
+    toast.style.opacity = '1';
     cancelLater(settingsToastTimer);
     settingsToastTimer = later(() => {
       toast.setAttribute('data-visible', 'false');
+      toast.style.opacity = '0';
     }, 1400);
   }
 
@@ -10530,10 +10649,10 @@
       }
     } catch {}
     if (typeof window.__agProjectCall !== 'function') return;
-    const modulesPayload = {};
+    const modulesPayload = { antiClaudeEnabled: Boolean(masterEnabled) };
     for (const grp of SETTINGS_GROUPS) {
       for (const [modKey, featKey] of grp.items) {
-        modulesPayload[modKey] = Boolean(FEAT[featKey]);
+        modulesPayload[modKey] = Boolean(SAVED_FEAT[featKey]);
       }
     }
     const reqPayload = {
@@ -10585,18 +10704,172 @@
     flashSettingsSavedToast();
   }
 
+  let masterToastTimer = 0;
+  function showMasterToggleToast(on) {
+    if (disposed || !document.body) return;
+    const isMac = /Mac/i.test(navigator.platform || '');
+    const hint = isMac ? '⌥⇧A' : 'Alt+Shift+A';
+    const zh = Boolean(SAVED_FEAT.i18n);
+    const text = on
+      ? zh
+        ? 'Anti-Claude 已开启'
+        : 'Anti-Claude resumed'
+      : zh
+        ? `Anti-Claude 已暂停 · 按 ${hint} 随时恢复`
+        : `Anti-Claude paused · Press ${hint} to resume`;
+    let toast = document.getElementById('ag-master-toggle-toast');
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = 'ag-master-toggle-toast';
+      toast.setAttribute('data-ag-i18n-ignore', '1');
+      toast.setAttribute('role', 'status');
+      toast.style.cssText =
+        'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:2147483647;' +
+        'padding:8px 16px;border-radius:9999px;font-size:13px;font-weight:500;line-height:1.3;' +
+        'background:var(--card, #FFFFFF);color:var(--foreground, #141413);' +
+        'border:1px solid var(--card-border, var(--border, rgba(128,128,128,0.28)));' +
+        'box-shadow:0 8px 24px rgba(0,0,0,0.16);pointer-events:none;white-space:nowrap;';
+      document.body.appendChild(toast);
+    }
+    toast.textContent = text;
+    cancelLater(masterToastTimer);
+    masterToastTimer = later(() => {
+      masterToastTimer = 0;
+      const el = document.getElementById('ag-master-toggle-toast');
+      if (el) el.remove();
+    }, 1800);
+  }
+
+  function setMasterEnabled(nextOn, { showToast = false } = {}) {
+    const val = Boolean(nextOn);
+    if (val === masterEnabled) return;
+    masterEnabled = val;
+    localModOverrides.antiClaudeEnabled = val;
+    syncEffectiveFeat();
+
+    if (!masterEnabled) {
+      applyUiI18nState(false);
+      closeClaudeModelPopover();
+      closeQuotaPopover();
+      closeInlineEdit(false);
+      closeFileContextMenu();
+      closeTurnFileMenu();
+      dismissPasteAttachPill();
+      teardownProjectsWorkspace({ forceCloseAllModals: true });
+      clearAllFolderBadges();
+      removeRecentSection();
+      clearSidebarHideNativeProjects();
+      clearPinnedSidebarRowTooltips();
+      teardownCustomizationsEnhancement();
+      teardownOverviewPanel();
+      teardownNativeThemeYield();
+      teardownCodeBlocks();
+      clearAllTurnProcFolds();
+      clearAllTurnFileCards();
+      cleanupSettingsStatsGroup(settingsSidebarRef || document.querySelector('[data-testid="settings-sidebar"]'));
+      if (settingsHostRootRef && settingsHostRootRef.isConnected) {
+        settingsHostRootRef.removeAttribute('data-ag-settings-root');
+      }
+      document
+        .querySelectorAll(
+          '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-files-card, #ag-file-action-menu, #ag-file-openwith-sub, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
+        )
+        .forEach((el) => el.remove());
+      document
+        .querySelectorAll('[data-ag-model-open], [data-ag-inline-stream], [data-ag-has-tools], [data-ag-archived-restore-btn]')
+        .forEach((el) => {
+          el.removeAttribute('data-ag-model-open');
+          el.removeAttribute('data-ag-inline-stream');
+          el.removeAttribute('data-ag-has-tools');
+          el.removeAttribute('data-ag-archived-restore-btn');
+        });
+      restoreInlinePillBoundaries();
+      restoreLegacySidebarCjkNodes();
+      if (docRoot && docRoot.getAttribute('lang') === 'zh-CN') {
+        if (hadDocLang && origDocLang !== null) docRoot.setAttribute('lang', origDocLang);
+        else docRoot.removeAttribute('lang');
+      }
+      if (docRoot) {
+        docRoot.removeAttribute('data-ag-ux-lang');
+        docRoot.removeAttribute('data-ag-cjk-scale');
+      }
+      if (typeof ctx !== 'undefined' && ctx && typeof ctx.setMasterEnabled === 'function') {
+        try {
+          ctx.setMasterEnabled(false);
+        } catch {}
+      }
+      if (settingsNavBtn) {
+        settingsNavBtn.innerHTML = '<span class="truncate">Anti-Claude</span>';
+      }
+      if (settingsPanelEl && !settingsPanelEl.hidden) {
+        renderSettingsPanelContent(settingsPanelEl);
+      }
+    } else {
+      if (docRoot && origDocLang !== 'zh-CN') {
+        docRoot.setAttribute('lang', 'zh-CN');
+      }
+      if (docRoot) {
+        docRoot.setAttribute('data-ag-ux-lang', FEAT.i18n ? 'zh' : 'en');
+        docRoot.setAttribute('data-ag-cjk-scale', currentCjkScale);
+      }
+      if (typeof ctx !== 'undefined' && ctx && typeof ctx.setMasterEnabled === 'function') {
+        try {
+          ctx.setMasterEnabled(true);
+        } catch {}
+      }
+      applyUiI18nState(FEAT.i18n);
+      if (settingsSidebarRef && settingsSidebarRef.isConnected) {
+        tagSettingsHostRoot(settingsSidebarRef);
+        syncSettingsStatsGroup(settingsSidebarRef);
+      }
+      if (settingsNavBtn) {
+        settingsNavBtn.innerHTML = `<span class="truncate">${L('界面增强', 'UI Enhancements')}</span>`;
+      }
+      if (settingsPanelEl && !settingsPanelEl.hidden) {
+        renderSettingsPanelContent(settingsPanelEl);
+      }
+      syncStepStream();
+      syncSidebarEnhancements();
+      syncProjectsWorkspace();
+      syncCustomizationsEnhancement();
+      syncOverviewPanel(true);
+      scheduleSync();
+    }
+
+    persistUiPrefsToDaemon();
+    if (showToast) showMasterToggleToast(masterEnabled);
+    if (settingsPanelEl && !settingsPanelEl.hidden) flashSettingsSavedToast();
+  }
+
+  const onMasterShortcutKeyDown = (e) => {
+    if (disposed || !e || !e.altKey || !e.shiftKey || e.metaKey || e.ctrlKey || e.repeat) return;
+    const isKeyA = e.code === 'KeyA' || String(e.key || '').toLowerCase() === 'a';
+    if (!isKeyA) return;
+    const t = e.target;
+    const el = t && t.nodeType === 1 ? t : t && t.parentElement;
+    if (el && el.closest && el.closest('input, textarea, .xterm')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setMasterEnabled(!masterEnabled, { showToast: true });
+  };
+  document.addEventListener('keydown', onMasterShortcutKeyDown, true);
+
   function setModuleOverride(modKey, featKey, nextBool) {
     const val = Boolean(nextBool);
     localModOverrides[modKey] = val;
-    FEAT[featKey] = val;
-    if (featKey === 'turnEndFold' && val && FEAT.stepUnfold) {
+    SAVED_FEAT[featKey] = val;
+    if (featKey === 'turnEndFold' && val && SAVED_FEAT.stepUnfold) {
       localModOverrides.claudeUxStepUnfold = false;
-      FEAT.stepUnfold = false;
+      SAVED_FEAT.stepUnfold = false;
+      syncEffectiveFeat();
       applyImmediateFeatureEffects('stepUnfold', false);
-    } else if (featKey === 'stepUnfold' && val && FEAT.turnEndFold) {
+    } else if (featKey === 'stepUnfold' && val && SAVED_FEAT.turnEndFold) {
       localModOverrides.claudeUxTurnEndFold = false;
-      FEAT.turnEndFold = false;
+      SAVED_FEAT.turnEndFold = false;
+      syncEffectiveFeat();
       applyImmediateFeatureEffects('turnEndFold', false);
+    } else {
+      syncEffectiveFeat();
     }
     persistUiPrefsToDaemon();
     applyImmediateFeatureEffects(featKey, FEAT[featKey]);
@@ -10606,10 +10879,33 @@
 
   function syncSettingsSwitchesUi() {
     if (!settingsPanelEl) return;
+    const masterSw = settingsPanelEl.querySelector('[data-ag-cux-master-switch="1"]');
+    if (masterSw) {
+      masterSw.setAttribute('aria-checked', String(Boolean(masterEnabled)));
+      masterSw.style.backgroundColor = masterEnabled
+        ? 'var(--primary, #2F75C3)'
+        : 'var(--secondary, rgba(128,128,128,0.28))';
+      const knob = masterSw.firstElementChild;
+      if (knob) knob.style.transform = masterEnabled ? 'translateX(16px)' : 'translateX(2px)';
+    }
+    const subWrap = settingsPanelEl.querySelector('[data-ag-cux-submodules="1"]');
+    if (subWrap) {
+      subWrap.style.opacity = masterEnabled ? '' : '0.45';
+      subWrap.style.pointerEvents = masterEnabled ? '' : 'none';
+      subWrap.style.userSelect = masterEnabled ? '' : 'none';
+    }
     for (const grp of SETTINGS_GROUPS) {
       for (const [modKey, featKey] of grp.items) {
         const sw = settingsPanelEl.querySelector(`[data-ag-cux-switch="${modKey}"]`);
-        if (sw) sw.setAttribute('aria-checked', String(Boolean(FEAT[featKey])));
+        if (sw) {
+          const checked = Boolean(SAVED_FEAT[featKey]);
+          sw.setAttribute('aria-checked', String(checked));
+          sw.style.backgroundColor = checked
+            ? 'var(--primary, #2F75C3)'
+            : 'var(--secondary, rgba(128,128,128,0.28))';
+          const knob = sw.firstElementChild;
+          if (knob) knob.style.transform = checked ? 'translateX(16px)' : 'translateX(2px)';
+        }
       }
     }
     settingsPanelEl.querySelectorAll('[data-ag-cux-cjk-scale]').forEach((btn) => {
@@ -10617,7 +10913,7 @@
     });
     const pasteRow = settingsPanelEl.querySelector('[data-ag-cux-paste-threshold-row]');
     if (pasteRow) {
-      pasteRow.hidden = !FEAT.longPasteAttach;
+      pasteRow.hidden = !SAVED_FEAT.longPasteAttach;
     }
     const pasteRange = settingsPanelEl.querySelector('[data-ag-cux-paste-range]');
     if (pasteRange) {
@@ -10633,8 +10929,32 @@
     }
   }
 
+  function hideNativeSettingsSiblings(rightContainer, keepEl) {
+    if (!rightContainer) return;
+    for (const ch of Array.from(rightContainer.children)) {
+      if (ch === keepEl) continue;
+      if (!ch.hasAttribute('data-ag-prev-display')) {
+        ch.setAttribute('data-ag-prev-display', ch.style.display || '');
+      }
+      ch.style.display = 'none';
+    }
+  }
+
+  function restoreNativeSettingsSiblings(rightContainer) {
+    if (!rightContainer) return;
+    for (const ch of Array.from(rightContainer.children)) {
+      if (ch.hasAttribute('data-ag-prev-display')) {
+        ch.style.display = ch.getAttribute('data-ag-prev-display') || '';
+        ch.removeAttribute('data-ag-prev-display');
+      }
+    }
+  }
+
   function closeClaudeUxSettingsPane() {
-    if (settingsRightRef) settingsRightRef.removeAttribute('data-ag-claude-settings-open');
+    if (settingsRightRef) {
+      settingsRightRef.removeAttribute('data-ag-claude-settings-open');
+      restoreNativeSettingsSiblings(settingsRightRef);
+    }
     if (settingsSidebarRef) settingsSidebarRef.removeAttribute('data-ag-claude-nav-open');
     if (settingsNavBtn) {
       settingsNavBtn.classList.remove('bg-sidebar-secondary');
@@ -10661,7 +10981,7 @@
     settingsRightRef.setAttribute('data-ag-claude-settings-open', 'true');
     settingsNavBtn.classList.add('bg-sidebar-secondary');
     settingsNavBtn.setAttribute('aria-current', 'page');
-    syncSettingsStatsGroup(settingsSidebarRef);
+    if (masterEnabled) syncSettingsStatsGroup(settingsSidebarRef);
 
     if (!settingsPanelEl || settingsPanelEl.parentElement !== settingsRightRef) {
       if (settingsPanelEl) settingsPanelEl.remove();
@@ -10672,6 +10992,7 @@
       settingsRightRef.appendChild(panel);
       settingsPanelEl = panel;
     }
+    hideNativeSettingsSiblings(settingsRightRef, settingsPanelEl);
     renderSettingsPanelContent(settingsPanelEl);
     settingsPanelEl.hidden = false;
     syncSettingsSwitchesUi();
@@ -10910,7 +11231,7 @@
       }
       return;
     }
-    tagSettingsHostRoot(sb);
+    if (masterEnabled) tagSettingsHostRoot(sb);
     if (settingsNavWrap && settingsNavWrap.isConnected && settingsSidebarRef === sb) {
       if (!settingsRightRef || !settingsRightRef.isConnected) {
         const splitRootLive =
@@ -10923,7 +11244,7 @@
         const rightContentLive = (rightOuterLive && rightOuterLive.firstElementChild) || rightOuterLive;
         if (rightContentLive) settingsRightRef = rightContentLive;
       }
-      syncSettingsStatsGroup(sb);
+      if (masterEnabled) syncSettingsStatsGroup(sb);
       return;
     }
     if (settingsSidebarRef && settingsSidebarRef !== sb) {
@@ -10938,7 +11259,7 @@
     const rightOuter = splitRoot && splitRoot.children && splitRoot.children.length >= 2 ? splitRoot.children[splitRoot.children.length - 1] : null;
     const rightContent = (rightOuter && rightOuter.firstElementChild) || rightOuter;
     if (!anchorBtn || !anchorBtn.parentElement || !anchorBtn.parentElement.parentElement || !rightContent) {
-      syncSettingsStatsGroup(sb);
+      if (masterEnabled) syncSettingsStatsGroup(sb);
       return;
     }
 
@@ -10953,7 +11274,7 @@
     btn.type = 'button';
     btn.setAttribute('data-testid', 'settings-nav-item-ClaudeUX');
     btn.className = (anchorBtn.className || '').replace(/\bbg-sidebar-secondary\b/g, 'hover:bg-sidebar-muted');
-    btn.innerHTML = `<span class="truncate">${L('界面增强', 'UI Enhancements')}</span>`;
+    btn.innerHTML = `<span class="truncate">${masterEnabled ? L('界面增强', 'UI Enhancements') : 'Anti-Claude'}</span>`;
     btn.addEventListener('click', () => openClaudeUxSettingsPane());
     navWrap.appendChild(btn);
 
@@ -10961,7 +11282,7 @@
     sb.addEventListener('click', onNativeSettingsNavClick, true);
     settingsNavWrap = navWrap;
     settingsNavBtn = btn;
-    syncSettingsStatsGroup(sb);
+    if (masterEnabled) syncSettingsStatsGroup(sb);
   }
 
   /* ==========================================================================
@@ -18263,7 +18584,9 @@
         el.removeAttribute('data-ag-todo-empty-wrap');
         el.removeAttribute('data-ag-todo-marker-line');
       });
-    applyUiI18nState(FEAT.i18n);
+    if (masterEnabled) {
+      applyUiI18nState(FEAT.i18n);
+    }
     if (needsInitialPrefsSync) {
       persistUiPrefsToDaemon(localOverrideTs || Date.now());
     }
@@ -18352,6 +18675,13 @@
       .querySelectorAll('[data-ag-archived-restore-btn]')
       .forEach((el) => el.removeAttribute('data-ag-archived-restore-btn'));
     document.removeEventListener('click', onDocClick, true);
+    document.removeEventListener('keydown', onMasterShortcutKeyDown, true);
+    if (masterToastTimer) {
+      cancelLater(masterToastTimer);
+      masterToastTimer = 0;
+    }
+    const masterToast = document.getElementById('ag-master-toggle-toast');
+    if (masterToast) masterToast.remove();
     document.removeEventListener('contextmenu', onFileMentionContextMenuCapture, true);
     document.removeEventListener('pointerdown', onOutsidePopoverPointerDown, true);
     document.removeEventListener('keydown', onPopoverKeyDown, true);

@@ -129,10 +129,10 @@ html,
 body,
 body[data-agy-theme],
 body[data-agy-theme] :where(.font-sans),
-body[data-agy-font],
-body[data-agy-font="google-sans"],
-body[data-agy-font="inter"],
-body[data-agy-font] :where(.font-sans),
+html:not([data-ag-native-theme="1"]) body[data-agy-font],
+html:not([data-ag-native-theme="1"]) body[data-agy-font="google-sans"],
+html:not([data-ag-native-theme="1"]) body[data-agy-font="inter"],
+html:not([data-ag-native-theme="1"]) body[data-agy-font] :where(.font-sans),
 .pdf-sdk-root {
   --vscode-font-family: var(--ag-sans-stack) !important;
   --editor-font-family: 'SF Mono', 'Anthropic Mono', 'Anthropic Mono Web', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei UI', ui-monospace, monospace !important;
@@ -432,6 +432,7 @@ html:not([data-ag-native-theme="1"]):not([data-ag-theme-mode="dark"])[data-ag-pr
 
   --sidebar: #F9F9F8 !important;
   --shell: #F9F9F8 !important;
+  --shell-canvas: #F9F9F8 !important;
   --vscode-sideBar-background: #F9F9F8 !important;
   --sidebar-secondary: #EFEFED !important;
   --sidebar-muted: #F4F4F2 !important;
@@ -513,6 +514,7 @@ html:not([data-ag-native-theme="1"])[data-ag-preset] body[data-agy-theme].dark {
   --placeholder: #72716C !important;
 
   --shell: #191918 !important;
+  --shell-canvas: #191918 !important;
   --sidebar: #191918 !important;
   --vscode-sideBar-background: #191918 !important;
   --sidebar-secondary: #2F2F2D !important;
@@ -673,8 +675,8 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) :is(#antigravity\.agentSid
   box-shadow: 0 6px 22px rgba(0, 0, 0, 0.34) !important;
 }
 
-body[data-agy-theme][data-newux-theme="onyx"] .surface-composer > .surface-composer-card,
-body[data-agy-theme][data-newux-theme="onyx"] .surface-composer:focus-within > .surface-composer-card,
+.agy-floating-composer-expanded .surface-composer > .surface-composer-card,
+.agy-floating-composer-expanded .surface-composer:focus-within > .surface-composer-card,
 #antigravity\.agentSidePanelInputBox .surface-composer-card,
 #antigravity\.agentSidePanelInputBox:focus-within .surface-composer-card,
 #antigravity\.agentSidePanelInputBox > div.bg-card:not([data-mention-menu]):not([role="listbox"]),
@@ -3441,6 +3443,22 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-settings-group {
 :is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-settings-group {
   background-color: var(--card, #2A2A28) !important;
   border: 1px solid var(--card-border, rgba(255, 255, 255, 0.10)) !important;
+}
+
+[data-ag-cux-master-card="1"] {
+  border-radius: 12px !important;
+  overflow: hidden !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) [data-ag-cux-master-card="1"] {
+  background-color: var(--card, #FFFFFF) !important;
+  border: 1px solid rgba(47, 117, 195, 0.28) !important;
+  box-shadow: 0 1px 3px rgba(47, 117, 195, 0.06) !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) [data-ag-cux-master-card="1"] {
+  background-color: var(--card, #2A2A28) !important;
+  border: 1px solid rgba(47, 113, 227, 0.34) !important;
 }
 
 .ag-cux-settings-row {

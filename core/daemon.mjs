@@ -76,6 +76,7 @@ const GLOBAL_AGENTS_DIR = path.resolve(
 const RESERVED_AGENT_NAMES = new Set(['self', 'browser', 'research', 'deepagent', 'review-agent', 'image-generator']);
 const ALLOWED_AGENT_TOOLS = ['read_file', 'edit_file', 'write_file', 'run_command', 'manage_task', 'search_web'];
 const ALLOWED_UI_MODULE_KEYS = new Set([
+  'antiClaudeEnabled',
   'i18n',
   'metrics',
   'composerWaxSeal',
@@ -1099,6 +1100,7 @@ function rebuildBundleIfNeeded() {
   const enabled = rawCfg?.enabled !== false;
   const modules = Object.assign(
     {
+      antiClaudeEnabled: true,
       i18n: false,
       metrics: true,
       zoomShortcuts: true,
@@ -4699,7 +4701,15 @@ export async function attachTarget(page, endpoint, opts = {}) {
   };
 
   const pushMetricsToTarget = async (cascadeId, force = false) => {
-    if (!entry.hostConfirmed || !activeConfig.enabled || activeConfig.modules.metrics === false || page.type === 'iframe') return;
+    if (
+      !entry.hostConfirmed ||
+      !activeConfig.enabled ||
+      activeConfig.modules.antiClaudeEnabled === false ||
+      activeConfig.modules.metrics === false ||
+      page.type === 'iframe'
+    ) {
+      return;
+    }
     const cid = cascadeId || entry.watchedCascadeId;
     if (!cid || !UUID_RE.test(cid)) return;
     const candidateConvDirs = [
@@ -5211,8 +5221,9 @@ async function runVerifyOnce() {
   };
 
   let { themeStyle, customStyle, hostPages } = await inspectLiveStyles();
-  const stylesReady = () => themeStyle.present && (!activeConfig.modules.customCss || customStyle.present);
-  if (hostPages > 0 && activeConfig.enabled && !stylesReady()) {
+  const masterPaused = activeConfig.modules.antiClaudeEnabled === false;
+  const stylesReady = () => masterPaused || (themeStyle.present && (!activeConfig.modules.customCss || customStyle.present));
+  if (hostPages > 0 && activeConfig.enabled && !masterPaused && !stylesReady()) {
     for (let i = 0; i < 4 && !stylesReady(); i++) {
       await new Promise((r) => setTimeout(r, 350));
       ({ themeStyle, customStyle, hostPages } = await inspectLiveStyles());
@@ -5237,6 +5248,7 @@ async function runVerifyOnce() {
   const ok =
     reachable &&
     (!activeConfig.enabled ||
+      masterPaused ||
       (themeStyle.present && (!activeConfig.modules.customCss || customStyle.present)));
 
   console.log(

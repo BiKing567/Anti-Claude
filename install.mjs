@@ -804,6 +804,7 @@ function rollbackSelfRepo(targetSha) {
 function rankCdpPageTarget(t) {
   const url = String(t?.url || '');
   const title = String(t?.title || '');
+  if (url.startsWith('data:') || url.startsWith('about:')) return 9;
   if (url.startsWith('vscode-file://')) return 0;
   if (/Antigravity/i.test(title) || /workbench|jetski/i.test(url)) return 1;
   if (url.includes('127.0.0.1:')) return 2;
@@ -963,9 +964,23 @@ export async function cdpPrefs(setMap) {
 /* Step-stream settings (recorded for rollback)                               */
 /* -------------------------------------------------------------------------- */
 
-async function applyStepUnlock(state) {
+export async function applyStepUnlock(state, opts = {}) {
   const settings = (state.settings = state.settings || {});
-  const live = await cdpPrefs({ project4kMode: 1, verboseConversationSteps: true });
+  const probe = typeof opts.cdpPrefsFn === 'function' ? opts.cdpPrefsFn : cdpPrefs;
+  const delays = Array.isArray(opts.retryDelaysMs)
+    ? opts.retryDelaysMs
+    : opts.retry === false || process.env.ANTI_CLAUDE_FAST_TEST === '1'
+      ? []
+      : [600, 1000, 1400, 2000];
+  const isTransientColdBoot = (r) =>
+    Boolean(r && !r.ok && (r.reason === 'pref_store_not_found' || r.reason === 'main_page_not_found'));
+
+  let live = await probe({ project4kMode: 1, verboseConversationSteps: true });
+  for (let i = 0; i < delays.length && isTransientColdBoot(live); i++) {
+    const ms = Number(delays[i]) || 0;
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+    live = await probe({ project4kMode: 1, verboseConversationSteps: true });
+  }
   if (live.before && !settings.live) settings.live = { captured: true, before: live.before };
 
   const actions = [];

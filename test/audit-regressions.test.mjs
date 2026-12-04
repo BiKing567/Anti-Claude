@@ -3031,6 +3031,240 @@ test('[Native Pass-through · gap detection] unknown native fields flag the Nati
   }
 });
 
+test('[v2.38.0 Compat · Model Selector] recognizes groupedModels, modelListFootnote, hidePlanAndUsage, and hasModelIcons without false drift dot', { skip: skipDom }, () => {
+  /* 1. All 4 new v2.38.0 keys with null footnote -> zero gaps, no drift dot */
+  {
+    const { api } = thirdPartyOnlyApi({
+      groupedModels: { 'gemini-4-neon': { displayName: 'Gemini 4 Neon' } },
+      modelListFootnote: null,
+      hidePlanAndUsage: false,
+      hasModelIcons: true
+    });
+    const { window, doc, fire } = mountModelMenuDom(api);
+    try {
+      fire('pointerdown');
+      const row = doc.querySelector('#ag-claude-model-popover [data-ag-cm-native]');
+      assert.equal(row.getAttribute('data-ag-cm-native-gaps'), null, 'v2.38.0 known keys do not produce soft gaps');
+      assert.equal(row.querySelector('.ag-cm-dot'), null, 'no false release-drift dot');
+    } finally {
+      window.close();
+    }
+  }
+  /* 2. String modelListFootnote renders inline without flagging native gaps */
+  {
+    const { api } = thirdPartyOnlyApi({
+      modelListFootnote: 'Managed by workspace policy',
+      hidePlanAndUsage: true
+    });
+    const { window, doc, fire } = mountModelMenuDom(api);
+    try {
+      fire('pointerdown');
+      const fnEl = doc.querySelector('#ag-claude-model-popover [data-ag-cm-footnote="1"]');
+      assert.ok(fnEl, 'string modelListFootnote is rendered');
+      assert.equal(fnEl.textContent.trim(), 'Managed by workspace policy');
+      const row = doc.querySelector('#ag-claude-model-popover [data-ag-cm-native]');
+      assert.equal(row.getAttribute('data-ag-cm-native-gaps'), null);
+    } finally {
+      window.close();
+    }
+  }
+  /* 3. Non-string React element modelListFootnote flags known soft gap without new: drift dot */
+  {
+    const { api } = thirdPartyOnlyApi({
+      modelListFootnote: { $$typeof: Symbol.for('react.element'), type: 'div' }
+    });
+    const { window, doc, fire } = mountModelMenuDom(api);
+    try {
+      fire('pointerdown');
+      const row = doc.querySelector('#ag-claude-model-popover [data-ag-cm-native]');
+      assert.equal(row.getAttribute('data-ag-cm-native-gaps'), 'modelListFootnote');
+      assert.equal(row.querySelector('.ag-cm-dot'), null, 'known modelListFootnote gap does not trigger new: dot');
+    } finally {
+      window.close();
+    }
+  }
+});
+
+test('[v2.38.0 Compat · Floating Composer & i18n] resolves visible expanded aux-pane floating composer and includes all 13 new Chinese keys', { skip: skipDom }, () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <div data-testid="conversation-view" data-cascade-id="c-1" style="display: none;">
+        <div id="antigravity.agentSidePanelInputBox" data-testid="agent-input-box">
+          <div class="flex min-w-0 flex-1 items-center">
+            <div><button data-testid="model-selector-trigger">Gemini 4 Neon</button></div>
+          </div>
+        </div>
+      </div>
+      <div data-testid="aux-pane-floating-composer" data-mode="expanded">
+        <div id="antigravity.agentSidePanelInputBox" data-testid="agent-input-box">
+          <div class="flex min-w-0 flex-1 items-center">
+            <div><button data-testid="model-selector-trigger">Gemini 4 Neon</button></div>
+          </div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/c/c-1', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  window.ctx = { modules: { claudeUxContextRing: true }, onCleanup: () => {} };
+  window.eval(customJsSrc);
+  try {
+    const floatHost = doc.querySelector('[data-testid="aux-pane-floating-composer"]');
+    const ring = doc.getElementById('ag-claude-ctx-ring');
+    assert.ok(ring, 'context ring mounts');
+    assert.ok(floatHost.contains(ring), 'context ring attaches to visible expanded floating composer instead of hidden main view');
+  } finally {
+    window.close();
+  }
+
+  const i18n = JSON.parse(fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8'));
+  for (const key of [
+    'Conversation width',
+    'Markdown artifact width',
+    'Terminal placement',
+    'Custom context menus',
+    'Seasonal touches',
+    'Small holiday details through Jan 1',
+    'Banked Resets',
+    'Refill your Gemini limits to 100%. The soonest-expiring reset is used first.',
+    'Show or Hide Plugins',
+    'Default (Gemini Pro)',
+    'Conversation steps',
+    'Screen reader mode',
+    'Typeface'
+  ]) {
+    assert.equal(typeof i18n[key], 'string', `i18n.json contains v2.38.0 key: ${key}`);
+    assert.ok(i18n[key].length > 0, `i18n.json value non-empty for: ${key}`);
+  }
+});
+
+test('[Master Switch] Settings toggle pauses all modules cleanly, preserves SAVED_FEAT in saveUiPrefs, and resumes without loss', { skip: skipDom }, () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const dom = new JSDOM(
+    `<!doctype html><html lang="en"><body>
+      <div data-split-root="true">
+        <div data-testid="settings-sidebar">
+          <div class="relative mx-2"><button type="button" data-testid="settings-nav-item-Appearance" class="px-2 py-1">Appearance</button></div>
+        </div>
+        <div>
+          <div id="native-settings-right">
+            <div id="native-appearance-pane">Native Appearance</div>
+          </div>
+        </div>
+      </div>
+      <div id="antigravity.agentSidePanelInputBox" data-testid="agent-input-box">
+        <div class="flex min-w-0 flex-1 items-center">
+          <div><button data-testid="model-selector-trigger">Gemini 4 Neon</button></div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/c/c-1', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  const savedCalls = [];
+  const runtimeMasterCalls = [];
+  window.__agProjectCall = (action, payload) => {
+    if (action === 'saveUiPrefs') savedCalls.push(payload);
+    return Promise.resolve({ ok: true });
+  };
+  window.ctx = {
+    modules: { antiClaudeEnabled: true, i18n: true, claudeUxContextRing: true, claudeUxModelMenu: true },
+    setMasterEnabled: (on) => runtimeMasterCalls.push(on),
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+  try {
+    assert.ok(doc.getElementById('ag-claude-ctx-ring'), 'context ring mounted when master switch is ON');
+    assert.equal(doc.documentElement.getAttribute('lang'), 'zh-CN');
+
+    const navBtn = doc.querySelector('[data-testid="settings-nav-item-ClaudeUX"]');
+    assert.ok(navBtn, 'UI Enhancements nav button exists');
+    navBtn.click();
+
+    const nativePane = doc.getElementById('native-appearance-pane');
+    assert.equal(nativePane.style.display, 'none', 'native right pane hidden inline when UI Enhancements is open');
+
+    const masterSw = doc.querySelector('[data-ag-cux-master-switch="1"]');
+    assert.ok(masterSw, 'master switch rendered at top of UI Enhancements');
+    assert.equal(masterSw.getAttribute('aria-checked'), 'true');
+    assert.equal(masterSw.firstElementChild.style.left, '', 'switch knob must not set inline left (avoids double offset with CSS translateX)');
+    assert.equal(masterSw.firstElementChild.style.transform, 'translateX(16px)');
+
+    /* Click master switch OFF */
+    masterSw.click();
+    assert.equal(doc.querySelector('[data-ag-cux-master-switch="1"]').firstElementChild.style.transform, 'translateX(2px)');
+    assert.equal(runtimeMasterCalls.at(-1), false, 'ctx.setMasterEnabled(false) called');
+    assert.equal(doc.getElementById('ag-claude-ctx-ring'), null, 'context ring torn down when paused');
+    assert.equal(doc.documentElement.getAttribute('lang'), 'en', 'original html lang restored when paused');
+    assert.equal(doc.documentElement.hasAttribute('data-ag-cjk-scale'), false, 'cjk scale attribute removed when paused');
+    assert.equal(navBtn.textContent.trim(), 'Anti-Claude', 'nav button stays reachable as Anti-Claude in paused native mode');
+    const pausedPayload = savedCalls.at(-1);
+    assert.equal(pausedPayload.modules.antiClaudeEnabled, false, 'persists antiClaudeEnabled: false');
+    assert.equal(pausedPayload.modules.i18n, true, 'preserves saved i18n: true while paused');
+    assert.equal(pausedPayload.modules.claudeUxContextRing, true, 'preserves saved contextRing: true while paused');
+
+    /* Click master switch back ON */
+    doc.querySelector('[data-ag-cux-master-switch="1"]').click();
+    assert.equal(runtimeMasterCalls.at(-1), true, 'ctx.setMasterEnabled(true) called on resume');
+    assert.ok(doc.getElementById('ag-claude-ctx-ring'), 'context ring restored on resume');
+    assert.equal(doc.documentElement.getAttribute('lang'), 'zh-CN');
+    assert.equal(savedCalls.at(-1).modules.antiClaudeEnabled, true);
+    assert.equal(savedCalls.at(-1).modules.i18n, true);
+  } finally {
+    window.close();
+  }
+});
+
+test('[Master Switch · Shortcut & Cold Standby] Alt+Shift+A toggles master state, skips inputs, and respects antiClaudeEnabled: false on boot', { skip: skipDom }, () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const dom = new JSDOM(
+    `<!doctype html><html lang="en"><body>
+      <input id="test-input" type="text" />
+      <div id="antigravity.agentSidePanelInputBox" data-testid="agent-input-box">
+        <div class="flex min-w-0 flex-1 items-center">
+          <div><button data-testid="model-selector-trigger">Gemini 4 Neon</button></div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/c/c-1', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  const runtimeCalls = [];
+  window.ctx = {
+    modules: { antiClaudeEnabled: false, i18n: true, claudeUxContextRing: true },
+    setMasterEnabled: (on) => runtimeCalls.push(on),
+    onCleanup: () => {}
+  };
+  window.eval(customJsSrc);
+  try {
+    /* Cold boot in paused state leaves DOM untouched */
+    assert.equal(doc.documentElement.getAttribute('lang'), 'en', 'cold boot paused does not touch html lang');
+    assert.equal(doc.getElementById('ag-claude-ctx-ring'), null, 'cold boot paused does not inject context ring');
+
+    /* Alt+Shift+A inside <input> is ignored */
+    const inp = doc.getElementById('test-input');
+    inp.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyA', key: 'Å', altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    assert.equal(runtimeCalls.length, 0, 'shortcut ignored inside <input>');
+
+    /* Alt+Shift+A on document resumes plugin and shows toast */
+    doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyA', key: 'Å', altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    assert.equal(runtimeCalls.at(-1), true, 'Alt+Shift+A resumes plugin');
+    assert.ok(doc.getElementById('ag-claude-ctx-ring'), 'context ring mounted after resume');
+    assert.ok(doc.getElementById('ag-master-toggle-toast'), 'status toast shown on shortcut toggle');
+
+    /* Alt+Shift+A again pauses plugin */
+    doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyA', key: 'Å', altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    assert.equal(runtimeCalls.at(-1), false, 'second Alt+Shift+A pauses plugin');
+    assert.equal(doc.getElementById('ag-claude-ctx-ring'), null, 'context ring removed after second toggle');
+  } finally {
+    window.close();
+  }
+});
+
 test('[Native Pass-through · sidebar] Coordinators section above Pinned is never used as the hide cut-off', { skip: skipDom }, () => {
   const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
   const dom = new JSDOM(

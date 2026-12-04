@@ -6,6 +6,7 @@
   "cjkFontScale": "95",
   "longPasteThreshold": 2000,
   "modules": {
+    "antiClaudeEnabled": true,
     "i18n": false,
     "metrics": true,
     "composerWaxSeal": false,

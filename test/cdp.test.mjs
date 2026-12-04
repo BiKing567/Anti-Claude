@@ -99,3 +99,34 @@ test('applied prefs report ok with before/after values', async () => {
   assert.equal(r.ok, true);
   assert.equal(r.before.project4kMode, 2);
 });
+
+test('applyStepUnlock retries transient pref_store_not_found on cold boot and succeeds', async () => {
+  let calls = 0;
+  const res = await mod.applyStepUnlock(
+    {},
+    {
+      retryDelaysMs: [0, 0, 0],
+      cdpPrefsFn: async () => {
+        calls++;
+        if (calls < 3) return { ok: false, reason: 'pref_store_not_found' };
+        return { ok: true, before: { project4kMode: 2 }, after: { project4kMode: 1, verboseConversationSteps: true } };
+      }
+    }
+  );
+  assert.equal(calls, 3);
+  assert.equal(res.live.ok, true);
+
+  let nonTransientCalls = 0;
+  const res2 = await mod.applyStepUnlock(
+    {},
+    {
+      retryDelaysMs: [0, 0],
+      cdpPrefsFn: async () => {
+        nonTransientCalls++;
+        return { ok: false, reason: 'app_not_running' };
+      }
+    }
+  );
+  assert.equal(nonTransientCalls, 1);
+  assert.equal(res2.live.ok, false);
+});
