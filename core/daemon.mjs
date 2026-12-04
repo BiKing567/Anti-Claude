@@ -3999,8 +3999,8 @@ export async function checkPluginUpdates({ force = false, reason = 'manual' } = 
       } catch {}
     }
 
-    let canFastForward = branch === 'main';
-    if (!canFastForward && branch && branch !== 'HEAD') {
+    let canFastForward = false;
+    if (branch && branch !== 'HEAD') {
       const ancRes = await gitRunner(['merge-base', '--is-ancestor', 'HEAD', 'origin/main'], { cwd: repoRoot, timeout: 4000 });
       canFastForward = Boolean(ancRes.ok);
     }
@@ -4046,6 +4046,11 @@ function validatePulledRepoFiles(repoRoot) {
   for (const rel of required) {
     if (!fs.existsSync(path.join(repoRoot, rel))) return false;
   }
+  try {
+    JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  } catch {
+    return false;
+  }
   return true;
 }
 
@@ -4082,17 +4087,15 @@ export async function applyPluginUpdate(opts = {}) {
       return { ok: false, error: fetchRes.error || 'fetch_failed', previousVersion, previousSha };
     }
 
-    if (branch !== 'main') {
-      const ancRes = await gitRunner(['merge-base', '--is-ancestor', 'HEAD', 'origin/main'], { cwd: repoRoot, timeout: 4000 });
-      if (!ancRes.ok) {
-        return { ok: false, error: `non_main_branch:${branch || 'detached'}`, branch, previousVersion, previousSha };
-      }
+    const ancRes =
+      branch && branch !== 'HEAD'
+        ? await gitRunner(['merge-base', '--is-ancestor', 'HEAD', 'origin/main'], { cwd: repoRoot, timeout: 4000 })
+        : { ok: false };
+    if (!ancRes.ok) {
+      return { ok: false, error: `non_main_branch:${branch || 'detached'}`, branch, previousVersion, previousSha };
     }
 
-    const mergeRes =
-      branch === 'main'
-        ? await gitRunner(['pull', '--ff-only', 'origin', 'main', '--quiet'], { cwd: repoRoot, timeout: 20000 })
-        : await gitRunner(['merge', '--ff-only', 'origin/main', '--quiet'], { cwd: repoRoot, timeout: 20000 });
+    const mergeRes = await gitRunner(['merge', '--ff-only', 'origin/main', '--quiet'], { cwd: repoRoot, timeout: 20000 });
     if (!mergeRes.ok) {
       return { ok: false, error: mergeRes.error || 'fast_forward_failed', previousVersion, previousSha };
     }

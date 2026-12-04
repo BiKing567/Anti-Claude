@@ -10446,12 +10446,22 @@
     pluginUpdateApplyErr = '';
   }
 
+  function dismissPluginUpdateModalForSession(st) {
+    const info = st || pluginUpdateState;
+    if (info) {
+      try {
+        window[PLUGIN_UPDATE_REMIND_KEY] = info.remoteFullSha || info.remoteVersion || 'later';
+      } catch {}
+    }
+    closePluginUpdateModal();
+  }
+
   function onPluginUpdateModalKeyDown(e) {
     if (disposed || !e || e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
     if (!pluginUpdateModalEl || !pluginUpdateModalEl.isConnected) return;
     e.preventDefault();
     e.stopPropagation();
-    if (!pluginUpdateApplying) closePluginUpdateModal();
+    if (!pluginUpdateApplying) dismissPluginUpdateModalForSession();
   }
 
   function renderPluginUpdateModal(info) {
@@ -10462,7 +10472,7 @@
       pluginUpdateModalEl.id = 'ag-claude-update-modal';
       pluginUpdateModalEl.setAttribute('data-ag-i18n-ignore', '1');
       pluginUpdateModalEl.addEventListener('click', (ev) => {
-        if (ev.target === pluginUpdateModalEl && !pluginUpdateApplying) closePluginUpdateModal();
+        if (ev.target === pluginUpdateModalEl && !pluginUpdateApplying) dismissPluginUpdateModalForSession();
       });
       document.body.appendChild(pluginUpdateModalEl);
     }
@@ -10528,9 +10538,15 @@
         <div class="ag-upd-commits">${commitsHtml}</div>
         ${statusLine}
         <div class="ag-pm-footer ag-pm-footer-split">
-          <button type="button" class="ag-pm-reveal-link" data-ag-upd-skip="1" ${pluginUpdateApplying ? 'disabled' : ''}>${escapeHtml(
-            L('忽略此版本', 'Skip this version')
-          )}</button>
+          ${
+            st.isSkipped
+              ? `<button type="button" class="ag-pm-reveal-link" data-ag-upd-unskip="1" ${pluginUpdateApplying ? 'disabled' : ''}>${escapeHtml(
+                  L('恢复此版本提醒', 'Resume reminders')
+                )}</button>`
+              : `<button type="button" class="ag-pm-reveal-link" data-ag-upd-skip="1" ${pluginUpdateApplying ? 'disabled' : ''}>${escapeHtml(
+                  L('忽略此版本', 'Skip this version')
+                )}</button>`
+          }
           <div class="ag-pm-footer-actions">
             <button type="button" class="ag-pm-secondary-btn" data-ag-upd-later="1" ${pluginUpdateApplying ? 'disabled' : ''}>${escapeHtml(
               L('稍后提醒', 'Remind later')
@@ -10545,17 +10561,13 @@
 
     pluginUpdateModalEl.querySelectorAll('[data-ag-upd-close]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (!pluginUpdateApplying) closePluginUpdateModal();
+        if (!pluginUpdateApplying) dismissPluginUpdateModalForSession(st);
       });
     });
     const laterBtn = pluginUpdateModalEl.querySelector('[data-ag-upd-later]');
     if (laterBtn) {
       laterBtn.addEventListener('click', () => {
-        if (pluginUpdateApplying) return;
-        try {
-          window[PLUGIN_UPDATE_REMIND_KEY] = st.remoteFullSha || st.remoteVersion || 'later';
-        } catch {}
-        closePluginUpdateModal();
+        if (!pluginUpdateApplying) dismissPluginUpdateModalForSession(st);
       });
     }
     const skipBtn = pluginUpdateModalEl.querySelector('[data-ag-upd-skip]');
@@ -10574,6 +10586,24 @@
         showProjectsFloatingNotice(L('已忽略该版本更新提醒，仍可在设置页随时检查', 'Version skipped (still accessible in Settings)'), 2400);
       });
     }
+    const unskipBtn = pluginUpdateModalEl.querySelector('[data-ag-upd-unskip]');
+    if (unskipBtn) {
+      unskipBtn.addEventListener('click', async () => {
+        if (pluginUpdateApplying) return;
+        if (typeof window.__agProjectCall === 'function') {
+          await window.__agProjectCall('skipPluginUpdate', { ref: '' }, 4000).catch(() => null);
+        }
+        if (pluginUpdateState) {
+          pluginUpdateState = Object.assign({}, pluginUpdateState, { skippedRef: '', isSkipped: false });
+        }
+        try {
+          if (window[PLUGIN_UPDATE_REMIND_KEY]) delete window[PLUGIN_UPDATE_REMIND_KEY];
+        } catch {}
+        renderPluginUpdateModal(pluginUpdateState);
+        refreshSettingsUpdateSection();
+        showProjectsFloatingNotice(L('已恢复此版本的更新提醒', 'Update reminders resumed'), 2000);
+      });
+    }
     const applyBtn = pluginUpdateModalEl.querySelector('[data-ag-upd-apply]');
     if (applyBtn) {
       applyBtn.addEventListener('click', () => applyPluginUpdateNow());
@@ -10582,8 +10612,9 @@
 
   function openPluginUpdateModal(info) {
     if (disposed) return;
+    if (info && typeof info === 'object') pluginUpdateState = info;
     pluginUpdateApplyErr = '';
-    renderPluginUpdateModal(info || pluginUpdateState);
+    renderPluginUpdateModal(pluginUpdateState);
   }
 
   async function applyPluginUpdateNow() {
@@ -10726,7 +10757,7 @@
     return `
       <h3 class="m-0">${escapeHtml(L('版本与更新', 'Updates & Version'))}</h3>
       <div class="ag-cux-settings-group">
-        <div class="ag-cux-settings-row">
+        <div class="ag-cux-settings-row ag-cux-upd-row">
           <div style="min-width:0;flex:1 1 auto">
             <div class="ag-cux-settings-title ag-cux-upd-title-row">
               <span>Anti-Claude v${escapeHtml(ver)}${escapeHtml(shaPart)}</span>
@@ -10769,6 +10800,7 @@
     bindSettingsUpdateSectionEvents(sec);
   }
 
+  let pluginUpdateStartupRetryDone = false;
   function initPluginUpdateWatchers() {
     if (disposed || typeof window.__agProjectCall !== 'function') return;
     if (!pluginUpdateStateLoaded) loadCachedPluginUpdateState();
@@ -10776,16 +10808,26 @@
     try {
       if (typeof sessionStorage === 'object' && sessionStorage) {
         alreadyCheckedThisSession = sessionStorage.getItem(PLUGIN_UPDATE_SESSION_KEY) === '1';
-        if (!alreadyCheckedThisSession) sessionStorage.setItem(PLUGIN_UPDATE_SESSION_KEY, '1');
       }
     } catch {}
     if (!alreadyCheckedThisSession && !pluginUpdateStartupTimer) {
-      pluginUpdateStartupTimer = later(() => {
+      const runStartupCheck = async () => {
         pluginUpdateStartupTimer = 0;
-        if (!disposed) {
-          triggerPluginUpdateCheck({ force: false, reason: 'startup', openModalOnUpdate: true });
+        if (disposed) return;
+        const res = await triggerPluginUpdateCheck({ force: false, reason: 'startup', openModalOnUpdate: true });
+        if (disposed) return;
+        if (res && (res.ok || res.error === 'not_git_checkout')) {
+          try {
+            if (typeof sessionStorage === 'object' && sessionStorage) {
+              sessionStorage.setItem(PLUGIN_UPDATE_SESSION_KEY, '1');
+            }
+          } catch {}
+        } else if (!pluginUpdateStartupRetryDone) {
+          pluginUpdateStartupRetryDone = true;
+          pluginUpdateStartupTimer = later(runStartupCheck, 60000);
         }
-      }, 3500);
+      };
+      pluginUpdateStartupTimer = later(runStartupCheck, 3500);
     }
     if (!pluginUpdateIntervalId) {
       pluginUpdateIntervalId = setInterval(() => {

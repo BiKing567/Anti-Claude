@@ -3093,8 +3093,8 @@ test('pluginUpdater: Settings bottom check section, startup/periodic popup, Skip
   });
 
   try {
-    /* Startup sets session check key once and schedules auto-check */
-    assert.equal(h.window.sessionStorage.getItem('ag-ac-update-session-checked'), '1');
+    /* Session check key is only marked after startup check completes cleanly (not prematurely) */
+    assert.equal(h.window.sessionStorage.getItem('ag-ac-update-session-checked'), null);
     await h.microtasks();
 
     /* Open Settings -> UI Enhancements -> bottom Updates section is rendered */
@@ -3118,11 +3118,11 @@ test('pluginUpdater: Settings bottom check section, startup/periodic popup, Skip
     assert.match(modal.textContent, /v3\.1\.16[\s\S]*v3\.1\.17/);
     assert.match(modal.textContent, /feat: polish sidebar spacing/);
 
-    /* Clicking Remind Later closes modal and suppresses automatic popups in same session */
-    modal.querySelector('[data-ag-upd-later]').click();
+    /* Clicking close (×) also suppresses automatic popups for same SHA in current session */
+    modal.querySelector('[data-ag-upd-close]').click();
     assert.equal(h.doc.getElementById('ag-claude-update-modal'), null);
     await h.window.__t.triggerPluginUpdateCheck({ force: false, reason: 'periodic', openModalOnUpdate: true });
-    assert.equal(h.doc.getElementById('ag-claude-update-modal'), null, 'remind later suppresses periodic popup for same SHA');
+    assert.equal(h.doc.getElementById('ag-claude-update-modal'), null, 'closing popup remembers remind-later for current session');
 
     /* Manual check still opens modal despite Remind Later, and Skip Version calls skipPluginUpdate */
     updSection.querySelector('[data-ag-cux-check-update="1"]').click();
@@ -3140,11 +3140,19 @@ test('pluginUpdater: Settings bottom check section, startup/periodic popup, Skip
     await h.window.__t.triggerPluginUpdateCheck({ force: false, reason: 'startup', openModalOnUpdate: true });
     assert.equal(h.doc.getElementById('ag-claude-update-modal'), null, 'skipped version suppresses auto popup');
 
-    /* Manual View Update -> Update now calls applyPluginUpdate and transitions Settings badge cleanly */
+    /* Manual View Update on skipped version offers Resume reminders -> restores Skip button */
     updSection.querySelector('[data-ag-cux-open-update]').click();
     modal = h.doc.getElementById('ag-claude-update-modal');
     assert.ok(modal);
-    modal.querySelector('[data-ag-upd-apply]').click();
+    const unskipBtn = modal.querySelector('[data-ag-upd-unskip]');
+    assert.ok(unskipBtn, 'skipped state shows Resume reminders button');
+    unskipBtn.click();
+    await h.microtasks();
+    assert.ok(rpcLog.some((x) => x.action === 'skipPluginUpdate' && x.payload.ref === ''));
+    assert.ok(h.doc.querySelector('#ag-claude-update-modal [data-ag-upd-skip]'), 'unskipping restores Skip button');
+
+    /* Update now calls applyPluginUpdate and transitions Settings badge cleanly */
+    h.doc.querySelector('#ag-claude-update-modal [data-ag-upd-apply]').click();
     await h.microtasks();
     await h.microtasks();
     assert.ok(rpcLog.some((x) => x.action === 'applyPluginUpdate'));
@@ -3178,6 +3186,7 @@ test('daemon plugin update helpers: startup/12h periodic check, skip tracking, d
     fs.writeFileSync(path.join(tmpRepo, 'rules', 'claude-execution-sync.md'), '# rule', 'utf8');
 
     let branch = 'main';
+    let canFf = true;
     let dirty = '';
     let behind = '2';
     let remoteFull = '2222222222222222222222222222222222222222';
@@ -3202,8 +3211,8 @@ test('daemon plugin update helpers: startup/12h periodic check, skip tracking, d
       if (cmd === 'rev-list --count HEAD..origin/main') return { ok: true, stdout: behind };
       if (cmd.startsWith('log ')) return { ok: true, stdout: '2222222\tfeat: release 3.1.17\n3333333\tfix: minor bug' };
       if (cmd === 'show origin/main:package.json') return { ok: true, stdout: JSON.stringify({ version: remoteVer }) };
-      if (cmd === 'merge-base --is-ancestor HEAD origin/main') return { ok: false, stdout: '' };
-      if (cmd === 'pull --ff-only origin main --quiet') {
+      if (cmd === 'merge-base --is-ancestor HEAD origin/main') return { ok: canFf, stdout: '' };
+      if (cmd === 'merge --ff-only origin/main --quiet') {
         localFull = remoteFull;
         localShort = remoteShort;
         behind = '0';
@@ -3248,15 +3257,21 @@ test('daemon plugin update helpers: startup/12h periodic check, skip tracking, d
     assert.equal(dirtyRes.ok, false);
     assert.equal(dirtyRes.error, 'dirty_worktree');
 
-    /* Diverged non-main branch blocks applyPluginUpdate safely */
+    /* Diverged local branch (even main) disables auto apply cleanly */
     dirty = '';
     branch = 'feat/custom';
+    canFf = false;
     const brRes = await daemon.applyPluginUpdate({ repoRoot: tmpRepo, stateFile, gitRunner: mockGit, runSyncUpgrade: false });
     assert.equal(brRes.ok, false);
     assert.equal(brRes.error, 'non_main_branch:feat/custom');
 
-    /* Clean main branch applies ff-only update cleanly */
     branch = 'main';
+    canFf = false;
+    const divMainCheck = await daemon.checkPluginUpdates({ force: true, reason: 'manual' }, { repoRoot: tmpRepo, stateFile, gitRunner: mockGit, now: () => t0 + daemon.UPDATE_CHECK_INTERVAL_MS + 3000 });
+    assert.equal(divMainCheck.canAutoApply, false);
+
+    /* Clean main branch applies ff-only update cleanly */
+    canFf = true;
     const okRes = await daemon.applyPluginUpdate({ repoRoot: tmpRepo, stateFile, gitRunner: mockGit, runSyncUpgrade: false });
     assert.equal(okRes.ok, true);
     assert.equal(okRes.updated, true);
